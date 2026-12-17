@@ -1,0 +1,1466 @@
+---
+title: "Multiple comparisons and multilevel models: the Tennessee STAR experiment"
+author: "Sam Borremans, Aahan Mehta"
+date: "December 2026"
+abstract: "When a randomized experiment is run in many sites, it's natural to ask where the treatment worked, but with many noisy site-level estimates some will look significant, or even have the wrong sign, just because of noise. Gelman, Hill and Yajima (2012) argue that the classical fix, widening every interval (Bonferroni, false discovery rate), targets the wrong errors, and that a multilevel model handles the problem by pulling the estimates toward each other instead. This project checks that argument on the kindergarten year of the Tennessee STAR class-size experiment (79 schools). A simulation study built around the STAR standard errors compares three classical procedures with four Bayesian models, a Gibbs sampler written from scratch is compared with Stan on the student-level hierarchical model, and everything is then applied to the STAR data. In the settings closest to STAR, the hierarchical model keeps most of the correct claims of unadjusted tests with about half as many wrong ones, while Bonferroni and Benjamini--Hochberg avoid errors mostly by missing real effects. On STAR, small classes raised kindergarten math scores by about 0.18 control-group standard deviations on average, and this holds up under every check of the priors, the standard errors and the classroom structure. The school-level conclusions are much more fragile. The hierarchical model only finds 16 schools with a positive effect, and the one school where small classes seemed harmful (school 73) is shrunk a lot toward the others but stays negative."
+output:
+  pdf_document:
+    number_sections: true
+    fig_crop: false
+fontsize: 11pt
+geometry: margin=2cm
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{placeins}
+  - \renewcommand{\floatpagefraction}{0.8}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.path = "figures/", dev = c("pdf", "png"), dpi = 200)
+library(rstan)
+```
+
+# Introduction
+
+The Tennessee STAR (Student/Teacher Achievement Ratio) project is one of the best known randomized experiments in education (Krueger, 1999). In its first year, kindergarten in 1985--86, students and teachers in 79 Tennessee schools were randomly assigned, within each school, to small classes (13--17 students), regular classes (22--25 students) or regular classes with a full-time teacher's aide. So each school is its own experiment, with its own effect of small classes $\delta_j$ that could vary a lot between schools. The average effect only shows whether small classes work in general, but a school deciding whether to keep its small classes would want to know whether it worked for them specifically. It's also useful to know where it worked best (and where it didn't work well) to see under what conditions class size helps.
+
+The problem is that each estimate $\hat\delta_j$ is based on only 34 to 138 students, and a few small classrooms, so it is noisy. With 79 estimates, it is highly likely that some will be far from the truth because of noise; for example, if each school were tested at level $\alpha = 0.05$ and small classes had no effect anywhere, about $79 \times 0.05 \approx 4$ schools would still come out significant. The schools with the biggest estimated effects are also those where the noise dragged the estimate furthest, so their effects are exaggerated, and a school can even be declared harmed by small classes when it actually benefited.
+
+The classical answer is to control the family-wise error rate (probability of at least one false rejection) as is the case with Bonferroni, or the false discovery rate (expected share of false rejections among the rejections) as with Benjamini and Hochberg, 1995. Both are built assuming the nulls $\delta_j = 0$, but those are unlikely to hold exactly in any school, since the students and teacher are different. Gelman, Hill and Yajima (2012) argue that the errors that actually do matter in this kind of study are Type S errors (claiming the wrong sign) and Type M errors (exaggerating the size) (Gelman and Tuerlinckx, 2000; Gelman and Carlin, 2014). They also explain that a multilevel model deals with these directly, as instead of widening every interval, it pulls the estimates toward each other (partial pooling). This is also accentuated when the estimates are noisy and the schools look alike. They illustrate this with an eight-site experiment (the Infant Health and Development Program), and with the eight schools of Rubin (1981).
+
+This project applies and verifies that argument on STAR, which has the same structure as their main example with ten times as many sites. Section \ref{sec:data} describes the data and the classical school-level estimates, and Section \ref{sec:methods} the procedures compared: three classical ones and four Bayesian models, from independent priors to a full hierarchical model. Section \ref{sec:sim} is a simulation study built around the STAR standard errors, to see when partial pooling beats the classical procedures and the other Bayesian models, and why. Section \ref{sec:H} fits the hierarchical model to the student-level data with a Gibbs sampler and with Stan, and checks that both agree. Section \ref{sec:star} applies everything to STAR, and Section \ref{sec:conclusions} sums up what a school district could be told. The derivations of the samplers are in Appendix \ref{sec:appendix}.
+
+# Data and classical estimates {#sec:data}
+
+```{r data}
+star <- readRDS("data/star_k.rds")
+```
+
+The data are the kindergarten year of the `STAR` data frame of the R package AER (Kleiber and Zeileis, 2008): one row per student who was in a STAR class in kindergarten and has a kindergarten math score, which is 5,871 students in 79 schools (1,762 in small classes, 4,109 in control classes, and 34 to 138 per school). The treated students are those in small classes, and the control students are all the others, in regular classes with or without an aide. Pooling the two regular arms gives each school a larger control group, and it loses little since the aides added little to achievement (Krueger, 1999). The outcome $Y_{ij}$ is the math score of student $i$ in school $j$, standardized with the mean and standard deviation of the control students, so all effects are in control-group standard deviations, the usual effect size scale in education. The file also has the location of each school (inner-city, suburban, rural or urban), which is only used in Section \ref{sec:location}.
+
+```{r ols}
+# OLS fit of Y_ij = gamma_j + delta_j * T_ij + eps_ij ("0 +": no overall intercept)
+fit_ols <- lm(math ~ 0 + factor(school) + factor(school):small, data = star)
+# Standard deviation of eps_ij
+sigma_ols <- summary(fit_ols)$sigma
+# delta_hat_j: the coefficients whose names contain ":small"
+delta_hat <- coef(fit_ols)[grep(":small", names(coef(fit_ols)))]
+
+counts <- table(star$school, star$small)
+n0 <- counts[, "0"]  # number of control students
+n1 <- counts[, "1"]  # number of treated students
+
+# Standard error of each delta_hat_j
+s <- sigma_ols * sqrt(1 / n1 + 1 / n0)
+
+est <- data.frame(school = as.integer(rownames(counts)), n1, n0, delta_hat, s)
+```
+
+Each school's effect is estimated by ordinary least squares (OLS) in the model of Section 2.2 of Gelman, Hill and Yajima (2012),
+$$Y_{ij} = \gamma_j + \delta_j T_{ij} + \varepsilon_{ij}, \qquad \varepsilon_{ij} \stackrel{\text{iid}}{\sim} N(0, \sigma^2), \qquad i = 1, \dots, n_j, \quad j = 1, \dots, J = 79,$$
+where $T_{ij} = 1$ for small classes, $\gamma_j$ is the mean control score of school $j$ and $\delta_j$ its effect of small classes. The residual sum of squares is
+$$\text{RSS} = \sum_{j=1}^J \Big[ \sum_{i:\, T_{ij} = 0} (Y_{ij} - \gamma_j)^2 + \sum_{i:\, T_{ij} = 1} (Y_{ij} - \gamma_j - \delta_j)^2 \Big].$$
+Since OLS minimizes this RSS, and the $j$-th term involves only $(\gamma_j, \delta_j)$, it can be minimized school by school. Let $\bar Y_{1j}$ and $\bar Y_{0j}$ be the treated and control sample means of school $j$. Setting the derivatives of the $j$-th term to zero:
+$$\begin{aligned}
+\frac{\partial}{\partial \delta_j}&: \ \sum_{i:\, T_{ij} = 1} (Y_{ij} - \gamma_j - \delta_j) = 0 && \Rightarrow \ \hat\gamma_j + \hat\delta_j = \bar Y_{1j}, \\
+\frac{\partial}{\partial \gamma_j}&: \ \sum_{i:\, T_{ij} = 0} (Y_{ij} - \gamma_j) + \underbrace{\sum_{i:\, T_{ij} = 1} (Y_{ij} - \gamma_j - \delta_j)}_{=\,0 \text{ by the line above}} = 0 && \Rightarrow \ \hat\gamma_j = \bar Y_{0j},
+\end{aligned}$$
+so $\hat\delta_j = \bar Y_{1j} - \bar Y_{0j}$, the plain difference in means, which is unbiased for $\delta_j$ because students were randomized within the school. Its standard error is $s_j = \hat\sigma_{\text{OLS}} (1/n_{1j} + 1/n_{0j})^{1/2}$, where $n_{1j}$ and $n_{0j}$ are the numbers of treated and control students. Using one $\sigma$ for all schools is a choice: it estimates the residual sd from all 5,871 students, where a separate sd for each school would be very noisy with as few as 9 treated students (Section \ref{sec:robust} checks what happens without it).
+
+$s_j$ depends only on the sample sizes, mostly on the smaller treated group: it ranges from `r round(min(s), 3)` to `r round(max(s), 3)`, with median $\tilde s = `r round(median(s), 3)`$. Every school has fewer treated than control students (Figure \ref{fig:data}a): $n_{1j}$ ranges from `r min(n1)` to `r max(n1)` and $n_{0j}$ from `r min(n0)` to `r max(n0)`, and $\hat\sigma_{\text{OLS}} = `r round(sigma_ols, 3)`$. The estimates $\hat\delta_j$ (Figure \ref{fig:data}b) have mean `r round(mean(delta_hat), 2)` and range from $`r round(min(delta_hat), 2)`$ (school 73) to `r round(max(delta_hat), 2)` (school 1); `r sum(delta_hat < 0)` of them are negative, but 73 still looks a bit like an outlier. The lines in Figure \ref{fig:data}b show the multiplicity problem directly: the `r sum(abs(delta_hat) > qnorm(0.975) * s)` schools outside the dashed lines are significant without adjustment, and the `r sum(abs(delta_hat) > qnorm(1 - 0.05 / (2 * length(s))) * s)` outside the dotted lines are still significant after Bonferroni. From now on the $s_j$ are treated as known. $\hat\sigma_{\text{OLS}}$ comes from 5,871 students, so its own uncertainty is negligible, and the student-level model of Section \ref{sec:H}, which estimates $\sigma$, gets the same value.
+
+```{r fig-data, fig.width = 7.5, fig.height = 3, fig.align = "center", fig.cap = "(a) Number of treated ($n_{1j}$) and control ($n_{0j}$) students in each of the 79 schools; the dashed line is $n_{0j} = n_{1j}$. (b) OLS estimates $\\hat\\delta_j$ against their standard errors $s_j$, with the lines $\\pm 1.96\\, s_j$ (dashed, unadjusted significance) and $\\pm 3.42\\, s_j$ (dotted, Bonferroni); the lowest and highest estimates are labelled with their school. \\label{fig:data}"}
+par(mfrow = c(1, 2), mar = c(4, 4, 2, 1), cex = 0.8)
+
+# (a) Treated against control students
+plot(est$n1, est$n0, pch = 19, xlim = c(0, max(est$n0)), ylim = c(0, max(est$n0)),
+     xlab = "treated students", ylab = "control students", main = "(a) Sample sizes")
+abline(a = 0, b = 1, lty = 2)  # line n0 = n1
+
+# (b) Estimates against their standard errors
+plot(est$s, est$delta_hat, pch = 19, xlim = c(0.15, max(est$s)), xlab = "standard error",
+     ylab = "estimated effect (control-group sd)", main = "(b) Estimates")
+abline(h = 0, col = "gray")
+# Thresholds +/- z * s: unadjusted (z = 1.96) and Bonferroni (z = 3.42)
+abline(a = 0, b = qnorm(0.975), lty = 2); abline(a = 0, b = -qnorm(0.975), lty = 2)
+z_bonf_J <- qnorm(1 - 0.05 / (2 * length(est$s)))
+abline(a = 0, b = z_bonf_J, lty = 3); abline(a = 0, b = -z_bonf_J, lty = 3)
+
+# School number next to the lowest and highest estimate
+extremes <- c(which.min(est$delta_hat), which.max(est$delta_hat))
+text(est$s[extremes], est$delta_hat[extremes], labels = est$school[extremes], pos = 4)
+```
+
+# Procedures compared {#sec:methods}
+
+```{r model-setup}
+J <- length(s)    # number of schools
+A <- 1            # prior sd of mu (M4) and of every theta_j (M1)
+c_cauchy <- 0.5   # scale of the half-Cauchy prior of tau (M2-M4)
+s_tilde <- median(s)
+```
+
+```{r procedures}
+# Classical Procedures
+# Benjamini-Hochberg
+bh_claim <- function(p) {
+  J <- length(p)
+  o <- order(p)                                  # school indices, smallest p first
+  below <- p[o] <= (1:J) * 0.05 / J              # p_(k) <= k * 0.05 / J
+  k <- if (any(below)) max(which(below)) else 0  # largest rank that passes (0 if none)
+  claim <- rep(FALSE, J)
+  claim[o[seq_len(k)]] <- TRUE                   # claims in the original school order
+  claim
+}
+
+classical <- function(y, s) {
+  p <- 2 * pnorm(-abs(y) / s)             # two-sided p-values of H0j: theta_j = 0
+  z_unadj <- qnorm(0.975)                 # 1.96
+  z_bonf <- qnorm(1 - 0.05 / (2 * J))     # 3.42 for J = 79
+  list(
+    Unadjusted = list(est = y, lower = y - z_unadj * s, upper = y + z_unadj * s, claim = p <= 0.05),
+    Bonferroni = list(est = y, lower = y - z_bonf * s, upper = y + z_bonf * s, claim = p <= 0.05 / J),
+    BH = list(est = y, lower = NA, upper = NA, claim = bh_claim(p)) # BH has no intervals
+  )
+}
+
+# M1
+# theta_j | y ~ N(A^2 y_j / (A^2 + s_j^2), A^2 s_j^2 / (A^2 + s_j^2))
+fit_M1 <- function(y, s) {
+  post_mean <- A^2 / (A^2 + s^2) * y
+  post_sd <- sqrt(A^2 * s^2 / (A^2 + s^2))
+  lower <- post_mean - qnorm(0.975) * post_sd
+  upper <- post_mean + qnorm(0.975) * post_sd
+  list(est = post_mean, lower = lower, upper = upper, claim = lower > 0 | upper < 0)
+}
+
+tau_grid <- seq(0.001, 3, by = 0.001)
+
+# M2
+fit_M2 <- function(y, s, n_draws = 2000) {
+
+  # pi(theta, tau | y) = pi(tau | y) * pi(theta | tau, y): tau first, then theta given tau
+
+  # y_j = theta_j + noise, with theta_j ~ N(0, tau^2) and noise ~ N(0, s_j^2) independent, so y_j | tau ~ N(0, s_j^2 + tau^2)
+  V <- outer(s^2, tau_grid^2, "+")
+
+  # pi(tau | y) ∝ pi(tau) * prod_j N(y_j; 0, s_j^2 + tau^2), kernel only (sample() normalizes prob)
+  post <- 1 / (1 + tau_grid^2 / c_cauchy^2) * apply(dnorm(y, 0, sqrt(V)), 2, prod)
+  tau <- sample(tau_grid, n_draws, replace = TRUE, prob = post)
+
+  # pi(theta | y, tau) ∝ p(y|theta, tau) * pi(theta | tau)
+  # since both are normals, theta_j | tau, y ~ N(tau^2 y_j / (s_j^2 + tau^2), s_j^2 tau^2 / (s_j^2 + tau^2))
+  # let B_j = s_j^2 / (s_j^2 + tau^2), then theta_j | tau, y ~ N((1 - B_j) y_j, (1 - B_j) s_j^2).
+
+  # Matrices with one row per draw and one column per school
+  s2_mat <- matrix(s^2, n_draws, J, byrow = TRUE)
+  y_mat <- matrix(y, n_draws, J, byrow = TRUE)
+
+  # B_j per draw: tau^2 is recycled down each column, so row d uses the d-th tau
+  B <- s2_mat / (s2_mat + tau^2)
+
+  # rnorm() returns a vector, reshaped to n_draws x J
+  theta <- matrix(rnorm(n_draws * J, mean = (1 - B) * y_mat, sd = sqrt((1 - B) * s2_mat)), n_draws, J)
+  list(theta = theta, tau = tau)
+}
+
+# M3
+fit_M3 <- function(y, s, n_draws = 2000, burn_in = 1000, thin = 5, tau2_start = 1) {
+
+  # No closed-form pi(tau | y) with a lambda_j per school, so a Gibbs sampler over the full conditionals
+
+  # Parameter expansion, so that every full conditional is a known distribution:
+  #   lambda_j = tau^2 * eta2_j with eta_j ~ C+(0, 1)
+  #   x ~ C+(0, a) iff x^2 | xi ~ IG(1/2, 1/xi), xi ~ IG(1/2, 1/a^2) (Makalic and Schmidt, 2016),
+  #   used for eta_j (with xi_j, a = 1) and for tau (with omega, a = c)
+  #   and an IG(a, b) draw is 1 / rgamma(a, rate = b)
+
+  # Starting values
+  theta <- y; eta2 <- rep(1, J); xi <- rep(1, J); tau2 <- tau2_start; omega <- 1
+  theta_keep <- matrix(NA, n_draws, J)   # kept draws of theta (one row per draw)
+  tau_keep <- numeric(n_draws)           # kept draws of tau
+  for (t in 1:(burn_in + thin * n_draws)) {
+
+    # pi(theta_j | rest) ∝ N(y_j; theta_j, s_j^2) * N(theta_j; 0, tau^2 eta2_j): the M2 update with
+    # prior variance tau^2 eta2_j instead of tau^2, so theta_j | rest ~ N(v_j y_j / s_j^2, v_j) with
+    # v_j = 1 / (1/s_j^2 + 1/(tau^2 eta2_j)), all J at once since the theta_j are independent given the rest
+    v <- 1 / (1 / s^2 + 1 / (eta2 * tau2))
+    theta <- rnorm(J, mean = v * y / s^2, sd = sqrt(v))
+
+    # pi(eta2_j | rest) ∝ N(theta_j; 0, tau^2 eta2_j) * IG(eta2_j; 1/2, 1/xi_j)
+    #                   ∝ eta2_j^(-2) exp(-(1/xi_j + theta_j^2 / (2 tau^2)) / eta2_j)
+    # so eta2_j | rest ~ IG(1, 1 / xi_j + theta_j^2 / (2 tau^2))
+    eta2 <- 1 / rgamma(J, shape = 1, rate = 1 / xi + theta^2 / (2 * tau2))
+
+    # pi(xi_j | rest) ∝ IG(eta2_j; 1/2, 1/xi_j) * IG(xi_j; 1/2, 1) ∝ xi_j^(-2) exp(-(1 + 1/eta2_j) / xi_j)
+    # so xi_j | rest ~ IG(1, 1 + 1 / eta2_j)
+    xi <- 1 / rgamma(J, shape = 1, rate = 1 + 1 / eta2)
+
+    # pi(tau^2 | rest) ∝ prod_j N(theta_j; 0, tau^2 eta2_j) * IG(tau^2; 1/2, 1/omega)
+    #                  ∝ (tau^2)^(-J/2 - 3/2) exp(-(1/omega + sum_j theta_j^2 / (2 eta2_j)) / tau^2)
+    # so tau^2 | rest ~ IG((J + 1) / 2, 1 / omega + sum_j theta_j^2 / (2 eta2_j))
+    tau2 <- 1 / rgamma(1, shape = (J + 1) / 2, rate = 1 / omega + sum(theta^2 / eta2) / 2)
+
+    # pi(omega | rest) ∝ IG(tau^2; 1/2, 1/omega) * IG(omega; 1/2, 1/c^2) ∝ omega^(-2) exp(-(1/c^2 + 1/tau^2) / omega)
+    # so omega | rest ~ IG(1, 1 / c^2 + 1 / tau^2)
+    omega <- 1 / rgamma(1, shape = 1, rate = 1 / c_cauchy^2 + 1 / tau2)
+
+    # Burn-in dropped, then every thin-th draw kept
+    if (t > burn_in && (t - burn_in) %% thin == 0) {
+      i <- (t - burn_in) / thin
+      theta_keep[i, ] <- theta
+      tau_keep[i] <- sqrt(tau2)
+    }
+  }
+  list(theta = theta_keep, tau = tau_keep)
+}
+
+# M4
+fit_M4 <- function(y, s, n_draws = 2000) {
+
+  # As M2 with theta_j ~ N(mu, tau^2), mu ~ N(0, A^2): tau first, then mu given tau, then theta given both
+
+  # y_j | mu, tau ~ N(mu, s_j^2 + tau^2)
+  V <- outer(s^2, tau_grid^2, "+")
+
+  # pi(mu | tau, y) ∝ pi(mu) * prod_j N(y_j; mu, V_j): a normal-normal update with J observations
+  # and prior N(0, A^2), so mu | tau, y ~ N(m, 1 / P) with precision P = 1/A^2 + sum_j 1/V_j
+  # and mean m = sum_j (y_j / V_j) / P
+  # One P and m per grid point (y / V divides y_j by row j of V)
+  P <- 1 / A^2 + colSums(1 / V)
+  m <- colSums(y / V) / P
+
+  # pi(tau | y) ∝ pi(tau) * integral of pi(mu) prod_j N(y_j; mu, V_j) over mu
+  # Completing the square in mu, that integral is the M2 product prod_j N(y_j; 0, V_j)
+  # times P^(-1/2) exp(P m^2 / 2), kernel only
+  post <- 1 / (1 + tau_grid^2 / c_cauchy^2) * P^(-1/2) * exp(P * m^2 / 2) *
+    apply(dnorm(y, 0, sqrt(V)), 2, prod)
+  # Grid positions g drawn, since mu needs m and P at the same g
+  g <- sample(length(tau_grid), n_draws, replace = TRUE, prob = post)
+  tau <- tau_grid[g]
+
+  # mu | tau, y ~ N(m, 1 / P) (rnorm takes the sd)
+  mu <- rnorm(n_draws, mean = m[g], sd = 1 / sqrt(P[g]))
+
+  # pi(theta_j | mu, tau, y) ∝ N(y_j; theta_j, s_j^2) * N(theta_j; mu, tau^2): the M2 update with prior mean mu,
+  # so theta_j | mu, tau, y ~ N((tau^2 y_j + s_j^2 mu) / (s_j^2 + tau^2), s_j^2 tau^2 / (s_j^2 + tau^2))
+  # With B_j = s_j^2 / (s_j^2 + tau^2): theta_j | mu, tau, y ~ N((1 - B_j) y_j + B_j mu, (1 - B_j) s_j^2)
+
+  # tau^2 and mu recycled down each column, so row d uses the d-th draws
+  s2_mat <- matrix(s^2, n_draws, J, byrow = TRUE)
+  y_mat <- matrix(y, n_draws, J, byrow = TRUE)
+  B <- s2_mat / (s2_mat + tau^2)
+  theta <- matrix(rnorm(n_draws * J, mean = (1 - B) * y_mat + B * mu,
+                        sd = sqrt((1 - B) * s2_mat)), n_draws, J)
+  list(theta = theta, mu = mu, tau = tau)
+}
+
+bayes_summary <- function(theta_draws) {
+  q <- apply(theta_draws, 2, quantile, probs = c(0.025, 0.975)) # 95% interval per school (2 x J)
+  list(est = colMeans(theta_draws), lower = q[1, ], upper = q[2, ], claim = q[1, ] > 0 | q[2, ] < 0)   # claim when the interval excludes 0
+}
+
+# Performance Measures of One Procedure in One Replication
+measures <- function(fit, theta) {
+  claim <- fit$claim
+  # Claims with the wrong sign
+  wrong <- claim & sign(fit$est) != sign(theta)
+  n_claim <- sum(claim)
+  c(claim_rate = n_claim / J,
+    # NA without claims (exaggeration ratio also when all claimed theta_j are 0)
+    type_s = if (n_claim > 0) sum(wrong) / n_claim else NA,
+    any_wrong = as.numeric(any(wrong)),
+    exaggeration = if (n_claim > 0 && sum(abs(theta[claim])) > 0)
+      sum(abs(fit$est[claim])) / sum(abs(theta[claim])) else NA,
+    rmse = sqrt(mean((fit$est - theta)^2)),
+    coverage = mean(fit$lower <= theta & theta <= fit$upper))  # NA for BH
+}
+
+# Pairwise Comparisons theta_j - theta_k
+pair_index <- combn(J, 2)                  # all J(J-1)/2 = 3081 pairs, one per column
+jj <- pair_index[1, ]; kk <- pair_index[2, ]   # first and second school of each pair
+z_bonf_pairs <- qnorm(1 - 0.05 / (2 * ncol(pair_index)))
+
+# Confidently ordered pairs (claim) and estimated differences (est)
+pairs_classical <- function(y, s, z) {
+  d <- y[jj] - y[kk]                      # estimated difference
+  se <- sqrt(s[jj]^2 + s[kk]^2)           # its standard error
+  list(claim = abs(d) > z * se, est = d)  # interval d +/- z * se excludes 0
+}
+pairs_BH <- function(y, s) {
+  d <- y[jj] - y[kk]
+  p <- 2 * pnorm(-abs(d) / sqrt(s[jj]^2 + s[kk]^2))   # p-value of theta_j = theta_k
+  list(claim = bh_claim(p), est = d)                   # BH over the 3,081 pairs
+}
+pairs_M4 <- function(theta_draws) {
+  # Share of draws with theta_j > theta_k, estimate of P(theta_j > theta_k | y)
+  p_greater <- colMeans(theta_draws[, jj] > theta_draws[, kk])
+  post_mean <- colMeans(theta_draws)
+  list(claim = p_greater > 0.975 | p_greater < 0.025,
+       est = post_mean[jj] - post_mean[kk])
+}
+# Share of pairs claimed, and share of claims in the wrong order
+pair_measures <- function(pc, theta) {
+  wrong <- pc$claim & sign(pc$est) != sign(theta[jj] - theta[kk])
+  c(claimed = mean(pc$claim),
+    wrong = if (any(pc$claim)) sum(wrong) / sum(pc$claim) else NA)
+}
+```
+
+Sections \ref{sec:sim} and \ref{sec:star} use the school-level model
+$$y_j \mid \theta_j \stackrel{\text{ind}}{\sim} N(\theta_j, s_j^2), \qquad j = 1, \dots, J = 79,$$
+with the $s_j$ of Section \ref{sec:data} known. In the simulation, $\theta_j$ and $y_j$ are simulated, and on STAR, $y_j = \hat\delta_j$ and $\theta_j = \delta_j$.
+
+## Classical procedures
+
+All three use $\hat\theta_j = y_j$ and the p-values $p_j = 2\Phi(-|y_j|/s_j)$ of $H_{0j}\colon \theta_j = 0$, at level $\alpha = 0.05$.
+
+* Unadjusted: reject $H_{0j}$ if $p_j \le \alpha$, i.e. if the interval $y_j \pm 1.96\, s_j$ excludes 0. This is what a separate analysis of each school would do.
+* Bonferroni: reject $H_{0j}$ if $p_j \le \alpha/J$, i.e. use the intervals $y_j \pm z_{1 - \alpha/(2J)}\, s_j$ ($z = `r sprintf("%.2f", qnorm(1 - 0.05 / (2 * J)))`$ for $J = 79$). Whatever the dependence among the tests, this keeps the family-wise error rate at most $\alpha$.
+* Benjamini--Hochberg (BH): order the p-values, $p_{(1)} \le \dots \le p_{(J)}$, let $\hat k = \max\{k\colon p_{(k)} \le k\alpha/J\}$ and reject the $\hat k$ smallest (none if there is no such $k$). For independent tests the FDR is at most $\alpha J_0/J \le \alpha$, where $J_0$ is the number of true nulls (Benjamini and Hochberg, 1995). BH is a decision rule only, without intervals. It's also the kind of correction Gelman, Hill and Yajima (2012) criticize in their comparison of U.S. states.
+
+## Bayesian models
+
+With $A = 1$ and $c = 0.5$, and $C_+(0, c)$ the half-Cauchy distribution with scale $c$:
+
+* (M1) Independent normal priors: $\theta_j \stackrel{\text{iid}}{\sim} N(0, A^2)$.
+* (M2) Normal shrinkage prior: $\theta_j \mid \tau \stackrel{\text{iid}}{\sim} N(0, \tau^2)$, $\tau \sim C_+(0, c)$.
+* (M3) Horseshoe prior (Carvalho, Polson and Scott, 2010): $\theta_j \mid \lambda_j \stackrel{\text{ind}}{\sim} N(0, \lambda_j)$, $\sqrt{\lambda_j} \mid \tau \stackrel{\text{iid}}{\sim} C_+(0, \tau)$, $\tau \sim C_+(0, c)$.
+* (M4) Hierarchical model: $\theta_j \mid \mu, \tau \stackrel{\text{iid}}{\sim} N(\mu, \tau^2)$, $\mu \sim N(0, A^2)$, $\tau \sim C_+(0, c)$, with $\mu$ and $\tau$ independent.
+
+The models differ only in how a school learns from the other schools. M1 learns nothing, M2 only how spread out the effects are, M3 learns a separate scale per school on top of a global one, and M4 both the spread and the center. M4 is the model Gelman, Hill and Yajima (2012) recommend. The hyperparameters are designed to be weakly informative on the effect size scale. $A = 1$ says that an average effect (or, under M1, any effect) beyond $\pm 2$ control-group standard deviations would be very surprising (which is a generous assumption for an education intervention) so the data decide where $\mu$ is. For the between-school sd $\tau$, the half-Cauchy is the weakly informative prior discussed by Gelman (2006): it's flat near 0, so it doesn't rule out little heterogeneity, and has a heavy tail, so it doesn't rule out a lot either. (Gelman (2006) recommends a uniform prior when there are many groups, as here; with 79 schools the choice makes no difference, see Section \ref{sec:robust}.) Its scale $c = 0.5$ is also its median, so the prior gives probability 1/2 to a between-school sd above half a control-group sd, which would already be a lot. M2--M4 get the same prior on $\tau$, the sd of the effects in M2 and M4 and the global scale in M3. For M1--M4, $\hat\theta_j = E[\theta_j \mid y]$ and the interval is the central 95% credible interval, to match the 95% classical intervals.
+
+## Claims and performance measures
+
+For every procedure, the sign of $\theta_j$ is claimed ("school $j$ is declared significant") when its interval excludes 0 (for BH, when $H_{0j}$ is rejected), and the claimed sign is the sign of $\hat\theta_j$. A claim is wrong if $\text{sign}(\hat\theta_j) \neq \text{sign}(\theta_j)$, with $\text{sign}(0) = 0$, so any claim about an effect that is exactly zero is wrong. Using the same rule for every procedure puts the classical and Bayesian ones on an equal footing. With $\mathcal C$ the set of claims in one data set, the measures are:
+
+* the claim rate $|\mathcal C|/J$ (the power, when no $\theta_j$ is exactly zero);
+* the Type S rate, the share of wrong claims in $\mathcal C$ (undefined if $\mathcal C = \emptyset$; when some $\theta_j$ are exactly zero, it includes the false discoveries);
+* the indicator that at least one claim is wrong;
+* the exaggeration ratio (Type M), $\sum_{j \in \mathcal C} |\hat\theta_j| / \sum_{j \in \mathcal C} |\theta_j|$;
+* the root mean squared error, $\text{RMSE} = \big(J^{-1} \sum_j (\hat\theta_j - \theta_j)^2\big)^{1/2}$;
+* the coverage of the 95% intervals (not for BH).
+
+The first four only look at the claims, which is what a reader of a "which schools benefited" report would see, and the last two look at all the schools.
+
+## Posterior computation {#sec:computation}
+
+```{r scenarios}
+# Scenarios of the Simulation Study (Section 4.2)
+tau_star <- round(c(0.25, 1, 2) * s_tilde, 2)   # tau* / s-tilde = 0.25, 1, 2
+scenarios <- list(
+  S1 = function() rnorm(J, 0,   tau_star[1]),
+  S2 = function() rnorm(J, 0,   tau_star[2]),
+  S3 = function() rnorm(J, 0,   tau_star[3]),
+  S4 = function() rnorm(J, 0.2, tau_star[1]),
+  S5 = function() rnorm(J, 0.2, tau_star[2]),
+  S6 = function() rnorm(J, 0.2, tau_star[3]),
+  # S7, non-normal: 90% of schools close to 0.2 (sd 0.1), 10% far from it (sd 1)
+  S7 = function() ifelse(runif(J) < 0.9, rnorm(J, 0.2, 0.1), rnorm(J, 0.2, 1)),
+  # S8, sparse: theta_j = 0 with probability 0.9, otherwise N(0, 0.7^2)
+  S8 = function() ifelse(runif(J) < 0.9, 0, rnorm(J, 0, 0.7)),
+  # S9, STAR-like: normal with the mean and sd of the STAR effects (Section 6.2)
+  S9 = function() rnorm(J, 0.18, 0.37),
+  # S10, harmful minority: 85% of schools around 0.25, 15% around -0.25 (sd 0.1 each)
+  S10 = function() ifelse(runif(J) < 0.85, rnorm(J, 0.25, 0.1), rnorm(J, -0.25, 0.1))
+)
+procedures <- c("Unadjusted", "Bonferroni", "BH", "M1", "M2", "M3", "M4")
+```
+
+```{r m3-check}
+# Check of the M3 Sampler: One Simulated Data Set per Scenario
+set.seed(702)
+m3_ess <- sapply(scenarios, function(draw_theta) {
+  y <- rnorm(J, mean = draw_theta(), sd = s)
+  f <- fit_M3(y, s)
+  # Array iterations x chains x parameters for monitor() (one chain)
+  mon <- monitor(array(cbind(f$theta, f$tau), dim = c(2000, 1, J + 1)),
+                 warmup = 0, print = FALSE)
+  c(theta = min(mon[1:J, "Bulk_ESS"]), tau = unname(mon[J + 1, "Bulk_ESS"]))
+})
+```
+
+The simulation fits every model thousands of times, so the samplers have to be fast. M1, M2 and M4 can be sampled exactly, and only M3 needs MCMC. Let $V_j = s_j^2 + \tau^2$, $B_j = s_j^2 / V_j$, and let $\text{IG}(a, b)$ be the inverse-gamma density $\propto x^{-a-1} e^{-b/x}$. The derivations are in Appendix \ref{sec:appendix}.
+
+M1 (exact). By the normal--normal conjugate update, the $\theta_j$ are independent a posteriori with $\theta_j \mid y \sim N\big(\frac{A^2}{A^2 + s_j^2} y_j, \frac{A^2 s_j^2}{A^2 + s_j^2}\big)$, so no sampling is needed.
+
+M2 (exact draws). Since $\pi(\theta, \tau \mid y) = \pi(\tau \mid y)\, \pi(\theta \mid \tau, y)$, $\tau$ is drawn first and then $\theta$ given that $\tau$. Given $\tau$, $y_j \mid \tau \sim N(0, V_j)$ independently, so $\pi(\tau \mid y) \propto \pi(\tau) \prod_j N(y_j; 0, V_j)$, and $\pi(\theta_j \mid \tau, y) \propto N(y_j; \theta_j, s_j^2)\, N(\theta_j; 0, \tau^2)$ is a normal--normal update:
+$$\pi(\tau \mid y) \propto \frac{1}{1 + \tau^2/c^2} \prod_{j=1}^J V_j^{-1/2} e^{-y_j^2 / (2 V_j)}, \qquad \theta_j \mid \tau, y \sim N\Big(\frac{\tau^2 y_j}{V_j}, \frac{s_j^2 \tau^2}{V_j}\Big) = N\big((1 - B_j) y_j,\ (1 - B_j) s_j^2\big).$$
+$\pi(\tau \mid y)$ is evaluated on a grid of 3,000 points of $(0, 3]$ and $\tau$ is drawn with probabilities proportional to it, so its normalizing constant is not needed. The step of 0.001 is far smaller than the posterior sd of $\tau$ (about 0.04 on STAR), and the upper end is far beyond any spread of effects seen here. Each $(\tau, \theta)$ is then an independent draw from the posterior, which is better than MCMC, since there is no burn-in and no autocorrelation to check.
+
+M3 (Gibbs sampler). Integrating out the $\lambda_j$ gives no closed form, so M3 needs MCMC. Write $\lambda_j = \tau^2 \eta_j^2$ with $\eta_j \sim C_+(0, 1)$, and use that $x \sim C_+(0, a)$ if $x^2 \mid \xi \sim \text{IG}(\frac12, \frac1\xi)$ and $\xi \sim \text{IG}(\frac12, \frac{1}{a^2})$ (Makalic and Schmidt, 2016), with $a = 1$ for each $\eta_j$ (auxiliary $\xi_j$) and $a = c$ for $\tau$ (auxiliary $\omega$). In this augmented model each full conditional is a normal--normal update ($\theta_j$, prior $N(0, \tau^2 \eta_j^2)$) or an inverse-gamma kernel:
+$$\theta_j \mid \cdot \sim N\Big(\frac{v_j y_j}{s_j^2}, v_j\Big),\ v_j = \Big(\frac{1}{s_j^2} + \frac{1}{\tau^2 \eta_j^2}\Big)^{-1}; \quad \eta_j^2 \mid \cdot \sim \text{IG}\Big(1, \frac{1}{\xi_j} + \frac{\theta_j^2}{2\tau^2}\Big); \quad \xi_j \mid \cdot \sim \text{IG}\Big(1, 1 + \frac{1}{\eta_j^2}\Big);$$
+$$\tau^2 \mid \cdot \sim \text{IG}\Big(\frac{J+1}{2}, \frac{1}{\omega} + \sum_{j} \frac{\theta_j^2}{2 \eta_j^2}\Big); \qquad \omega \mid \cdot \sim \text{IG}\Big(1, \frac{1}{c^2} + \frac{1}{\tau^2}\Big).$$
+The Gibbs sampler has the augmented posterior as invariant distribution and converges to it, and its $\theta$-marginal is the posterior of M3. Since $\tau$ mixes slowly, it runs 1,000 burn-in iterations and then 10,000, keeping every 5th, so that the 2,000 kept draws (as many as for M2 and M4) come from a longer run. On one simulated data set per scenario, the smallest bulk effective sample size (ESS; Vehtari et al., 2021) among the $\theta_j$ was between `r round(min(m3_ess["theta", ]))` and `r round(max(m3_ess["theta", ]))` (for $\tau$, between `r round(min(m3_ess["tau", ]))` and `r round(max(m3_ess["tau", ]))`; $\tau$ mixes very slowly when the effects are tiny, but only the $\theta_j$ are used).
+
+M4 (exact draws). As M2, but now $y_j \mid \mu, \tau \sim N(\mu, V_j)$, so the normal--normal update ($J$ observations, prior $N(0, A^2)$) gives $\mu \mid \tau, y \sim N(m, 1/P)$ with $P = A^{-2} + \sum_j V_j^{-1}$ and $m = P^{-1} \sum_j y_j / V_j$. Completing the square in $\mu$ and integrating it out multiplies the M2 expression for $\pi(\tau \mid y)$ by $P^{-1/2} e^{P m^2 / 2}$, and the same update with prior $N(\mu, \tau^2)$ gives $\theta_j \mid \mu, \tau, y \sim N\big((1 - B_j) y_j + B_j \mu,\ (1 - B_j) s_j^2\big)$. $\tau$ is drawn from the grid, then $\mu$, then the $\theta_j$, and since $\pi(\theta, \mu, \tau \mid y) = \pi(\tau \mid y)\, \pi(\mu \mid \tau, y)\, \pi(\theta \mid \mu, \tau, y)$ the draws are again exact.
+
+The simulation uses 2,000 draws per fit. The Monte Carlo error of a posterior mean is then about $1/\sqrt{2000} \approx 2\%$ of the posterior sd for M2 and M4 (about `r round(100 / sqrt(min(m3_ess["theta", ])))`% for M3, with an ESS of at least `r round(min(m3_ess["theta", ]))`), which is small compared with the estimation errors the measures are about. The application in Section \ref{sec:star} uses 4,000 draws.
+
+# Simulation study {#sec:sim}
+
+The goal is to see, in a controlled setting that mimics STAR, when partial pooling improves on the classical procedures and on the other Bayesian models, and why. In each replication, new effects $\theta_1, \dots, \theta_{79}$ are drawn, then $y_j \sim N(\theta_j, s_j^2)$ with the 79 STAR standard errors, and all seven procedures are fitted to the same data.
+
+## Predictions {#sec:predictions}
+
+Before running anything, the conditional posterior mean already says a lot. Under M4, $E[\theta_j \mid y, \mu, \tau] = (1 - B_j) y_j + B_j \mu$, and under M2 the same holds with $\mu = 0$. Let $\mu^*$ and $\tau^*$ be the true mean and sd of the effects. Since $B_j = 1/(1 + \tau^2/s_j^2)$, a typical school has $B_j \approx 1/(1 + (\tau^*/\tilde s)^2)$, which is 0.94, 0.5 and 0.2 for $\tau^*/\tilde s = 0.25, 1, 2$. Given $\theta_j$, the M2 estimate has bias $E[(1 - B_j) y_j \mid \theta_j] - \theta_j = -B_j \theta_j$, which is $-B_j \mu^*$ on average over the schools, while the bias of M4, $B_j(\mu - \theta_j)$, should average to around 0 once $\mu \approx \mu^*$ is learned. So M4 should beat M2 and M3 when $\mu^* \neq 0$ and $\tau^*/\tilde s$ is small. In that case M2 pulls every school toward 0, away from the truth, so it should lose in RMSE and coverage and make almost no claims, and M3 has no common mean either. All procedures should be more similar when $\tau^*/\tilde s$ is large, since then every $B_j$ is small and there is little shrinkage, and M2 and M4 should be very similar when $\mu^* = 0$, since they then shrink toward the same point. The most shrunk schools should be those with the largest $s_j$, so the fewest students (mostly the fewest treated students, since the treated groups are the smaller ones), since $B_j$ increases with $s_j$.
+
+## Scenarios
+
+Six normal scenarios draw $\theta_j \stackrel{\text{iid}}{\sim} N(\mu^*, \tau^{*2})$, which is the setting Gelman, Hill and Yajima (2012) have in mind: all effects are different from zero, they measure the same phenomenon, and they vary around a common value. $\mu^* = 0$ (S1--S3) is the case where shrinking toward 0 is right, and $\mu^* = 0.2$ (S4--S6) is close to the STAR average of 0.18. With $\tilde s = `r round(s_tilde, 3)`$, the values $\tau^* = `r tau_star[1]`, `r tau_star[2]`, `r tau_star[3]`$ give $\tau^*/\tilde s = 0.25, 1, 2$ (up to rounding), which by the predictions above go from effects that mostly can't be told apart from noise ($B_j \approx 0.94$), to half signal and half noise, to mostly signal ($B_j \approx 0.2$).
+
+Two more scenarios check what happens when the normal model is wrong. S7 (non-normal, not sparse): $\theta_j \sim 0.9\, N(0.2, 0.1^2) + 0.1\, N(0.2, 1)$. Most schools have nearly the same effect, and about 10% have effects that can be far from 0.2 in either direction, which could happen if a few small classes had a really good or bad teacher. S8 (sparse): $\theta_j = 0$ with probability 0.9, and $\theta_j \sim N(0, b^2)$ otherwise, with $b = 0.7 \approx 3 \tilde s$, big enough for the nonzero effects to be detectable. This is the setting BH and the horseshoe were designed for, and it's only here as a contrast.
+
+The last two scenarios were added after looking at the STAR data (Section \ref{sec:scenario}), to check the two conclusions that matter most for it. S9 (STAR-like): $\theta_j \sim N(0.18, 0.37^2)$, the mean and sd of the STAR effects, so $\tau^*/\tilde s \approx `r sprintf("%.1f", 0.37 / s_tilde)`$, between S5 and S6. S10 (harmful minority): 85% of the schools have effects around 0.25 and 15% around $-0.25$ (sd 0.1 each), so small classes hurt in a minority of schools, as school 73 might suggest. Unlike in S7, the minority is not centered at the common mean, so a single normal distribution describes it badly.
+
+Each scenario has 500 replications, with a fixed seed per scenario. With 500 replications the Monte Carlo standard errors (MCSE) of the averages are small (next section). Also, since all procedures see the same data in a replication, two procedures can be compared through their per-replication differences, which removes most of the noise. A difference is only discussed if it's more than 1.96 times its MCSE, like a 95% interval excluding 0.
+
+```{r simulation, eval = FALSE}
+# Simulation Study (about 25 minutes; output saved and loaded below)
+R <- 500                  # replications per scenario
+rows <- list()            # one row of measures per scenario x replication x procedure
+pair_rows <- list()       # pairwise results (scenarios S4-S6 and S9 only)
+for (k in seq_along(scenarios)) {
+  set.seed(701 + k)       # one seed per scenario starting at 702
+  for (r in 1:R) {
+    theta <- scenarios[[k]]()           # true effects
+    y <- rnorm(J, mean = theta, sd = s)  # data, with the fixed STAR standard errors s_j
+    # All procedures on the same data (c() joins the 3 classical fits and the 4 models)
+    draws_M4 <- fit_M4(y, s)$theta     # also used for the pairs
+    fits <- c(classical(y, s),
+              list(M1 = fit_M1(y, s),
+                   M2 = bayes_summary(fit_M2(y, s)$theta),
+                   M3 = bayes_summary(fit_M3(y, s)$theta),
+                   M4 = bayes_summary(draws_M4)))
+    # One row per procedure (t(): measures as a 1-row matrix)
+    for (p in procedures) {
+      rows[[length(rows) + 1]] <- data.frame(scenario = names(scenarios)[k], rep = r,
+                                             procedure = p, t(measures(fits[[p]], theta)))
+    }
+    # Pairwise comparisons in S4-S6 (normal, mu* = 0.2) and S9
+    if (names(scenarios)[k] %in% c("S4", "S5", "S6", "S9")) {
+      pm <- rbind(Unadjusted = pair_measures(pairs_classical(y, s, qnorm(0.975)), theta),
+                  Bonferroni = pair_measures(pairs_classical(y, s, z_bonf_pairs), theta),
+                  BH = pair_measures(pairs_BH(y, s), theta),
+                  M4 = pair_measures(pairs_M4(draws_M4), theta))
+      pair_rows[[length(pair_rows) + 1]] <- data.frame(scenario = names(scenarios)[k],
+                                                       rep = r, procedure = rownames(pm), pm,
+                                                       row.names = NULL)
+    }
+  }
+}
+sim <- do.call(rbind, rows)
+sim_pairs <- do.call(rbind, pair_rows)
+saveRDS(list(sim = sim, sim_pairs = sim_pairs), "results/sim_results.rds")
+# R and package versions
+writeLines(capture.output(print(sessionInfo(), locale = FALSE)), "results/session_info.txt")
+```
+
+```{r sim-results}
+res <- readRDS("results/sim_results.rds")
+sim <- res$sim
+# Procedures and scenarios in their original order (S10 would otherwise sort before S2)
+sim$procedure <- factor(sim$procedure, levels = procedures)
+sim$scenario <- factor(sim$scenario, levels = names(scenarios))
+n_scen <- length(scenarios)
+# Average of one measure, procedures x scenarios (undefined replications left out)
+avg_tab <- function(measure) {
+  tapply(sim[[measure]], list(sim$procedure, sim$scenario), mean, na.rm = TRUE)
+}
+# MCSE in the same layout: sd / sqrt(number of defined values)
+mcse_tab <- function(measure) {
+  tapply(sim[[measure]], list(sim$procedure, sim$scenario),
+         function(x) sd(x, na.rm = TRUE) / sqrt(sum(!is.na(x))))
+}
+# Replications where the measure is defined (with at least one claim for Type S and exaggeration)
+n_def <- function(measure) {
+  tapply(!is.na(sim[[measure]]), list(sim$procedure, sim$scenario), sum)
+}
+min_def <- 30   # averages over fewer replications than this are too noisy to show
+
+# Colour and symbol per procedure: classical gray squares, Bayesian coloured circles, M4 triangle
+proc_cols <- c("black", "gray50", "gray75", "#56B4E9", "#009E73", "#CC79A7", "#D55E00")
+proc_pch <- c(15, 15, 15, 19, 19, 19, 17)
+# Plot of one measure by scenario, procedures side by side with +/- 1.96 MCSE bars
+plot_measure <- function(measure, ylab, ylim, ref = NA) {
+  m <- avg_tab(measure)
+  se <- mcse_tab(measure)
+  m[n_def(measure) < min_def] <- NA            # too few replications: not shown
+  offset <- seq(-0.3, 0.3, length.out = 7)     # horizontal shift of each procedure
+  plot(NA, xlim = c(0.6, n_scen + 0.4), ylim = ylim, xaxt = "n", xlab = "", ylab = ylab)
+  axis(1, at = 1:n_scen, labels = colnames(m))
+  # Scenario group labels under the axis
+  mtext(c(expression(mu^"*" == 0), expression(mu^"*" == 0.2)), side = 1, line = 2,
+        at = c(2, 5), cex = 0.6)
+  abline(v = 1:(n_scen - 1) + 0.5, col = "gray85")   # lines between scenarios
+  if (!is.na(ref)) abline(h = ref, lty = 2)    # reference value (95% for coverage)
+  for (p in 1:7) {
+    x <- 1:n_scen + offset[p]
+    shown <- !is.na(m[p, ]) & m[p, ] <= ylim[2]
+    out <- !is.na(m[p, ]) & m[p, ] > ylim[2]   # averages above the top of the axis
+    segments(x[shown], (m[p, ] - 1.96 * se[p, ])[shown], x[shown],
+             (m[p, ] + 1.96 * se[p, ])[shown], col = proc_cols[p])
+    points(x[shown], m[p, shown], pch = proc_pch[p], cex = 0.65, col = proc_cols[p])
+    # Off-scale averages: upward arrow at the top edge, value below it
+    if (any(out)) {
+      arrows(x[out], ylim[2] - 0.1 * diff(ylim), x[out], ylim[2], length = 0.03,
+             col = proc_cols[p])
+      text(x[out], ylim[2] - 0.12 * diff(ylim), sprintf("%.2f", m[p, out]), srt = 90,
+           adj = c(1, 0.5), cex = 0.6, col = proc_cols[p])
+    }
+  }
+}
+# Legend of the procedures in one row above a multi-panel figure
+proc_legend <- function() {
+  par(fig = c(0, 1, 0, 1), oma = c(0, 0, 0, 0), mar = c(0, 0, 0, 0), cex = 1, new = TRUE)
+  plot.new()
+  legend("top", legend = procedures, col = proc_cols, pch = proc_pch, horiz = TRUE,
+         bty = "n", cex = 0.75, text.width = strwidth(procedures, cex = 0.75))
+}
+
+# Average of a measure for one procedure and scenario, as text
+v <- function(measure, proc, scen, digits = 2) {
+  sprintf(paste0("%.", digits, "f"), avg_tab(measure)[proc, scen])
+}
+# Paired difference between two procedures in one scenario, with its MCSE
+paired <- function(measure, scen, p1, p2) {
+  d <- sim[sim$scenario == scen & sim$procedure == p1, measure] -
+    sim[sim$scenario == scen & sim$procedure == p2, measure]
+  sprintf("$%.3f$ (MCSE %.3f)", mean(d), sd(d) / sqrt(length(d)))   # math mode for the minus sign
+}
+
+# Oracle RMSE (S1-S6): the posterior mean given mu* and tau* has variance (1 - B_j) s_j^2,
+# B_j = s_j^2 / (s_j^2 + tau*^2), so its MSE is the average of these over schools
+oracle <- sapply(rep(tau_star, 2), function(t) sqrt(mean(s^2 * t^2 / (s^2 + t^2))))
+
+# Claims and wrong claims per replication (0 wrong without claims)
+sim$n_claim <- J * sim$claim_rate
+sim$n_wrong <- ifelse(is.na(sim$type_s), 0, sim$type_s * sim$n_claim)
+n_correct <- tapply(sim$n_claim - sim$n_wrong, list(sim$procedure, sim$scenario), mean)
+n_wrong <- tapply(sim$n_wrong, list(sim$procedure, sim$scenario), mean)
+
+# FDR of BH in the sparse S8: share of wrong claims, counted as 0 without claims
+fdr_rep <- with(sim[sim$scenario == "S8" & sim$procedure == "BH", ],
+                ifelse(is.na(type_s), 0, type_s))
+fdr_bh_S8 <- mean(fdr_rep)
+fdr_bh_S8_se <- sd(fdr_rep) / sqrt(length(fdr_rep))
+```
+
+## Results {#sec:simresults}
+
+Figure \ref{fig:sim} and Table \ref{tab:tab-sim} give the results. The MCSEs are small: at most `r sprintf("%.3f", max(mcse_tab("claim_rate")))` for the claim rate, `r sprintf("%.3f", max(mcse_tab("rmse")))` for the RMSE, `r sprintf("%.3f", max(mcse_tab("coverage"), na.rm = TRUE))` for the coverage and `r sprintf("%.3f", max(mcse_tab("any_wrong")))` for $P$(at least one wrong). The Type S rate and the exaggeration ratio are only noisy in S1 and S2, where there are few claims and the true effects are tiny (in S2 the MCSE of the exaggeration ratio reaches `r sprintf("%.1f", max(mcse_tab("exaggeration")[, "S2"]))`). Every difference discussed below is more than 1.96 times its MCSE (e.g. RMSE of M4 minus M3 in S7: `r paired("rmse", "S7", "M4", "M3")`).
+
+* Unadjusted: the intervals always cover 95% and the RMSE is `r v("rmse", "Unadjusted", "S5")`, but when the effects are small the claims are unreliable. In S1, `r v("type_s", "Unadjusted", "S1")` of the claims have the wrong sign and `r v("any_wrong", "Unadjusted", "S1")` of the replications have at least one wrong claim, and when $\tau^*/\tilde s \le 1$ the claimed effects are exaggerated by a factor `r v("exaggeration", "Unadjusted", "S5", 1)` (S5) to `r v("exaggeration", "Unadjusted", "S1", 1)` (S1).
+* Bonferroni and BH keep the Type S rate and $P$(at least one wrong) low, but claim much less (S5: `r v("claim_rate", "Bonferroni", "S5")` and `r v("claim_rate", "BH", "S5")` against `r v("claim_rate", "Unadjusted", "S5")`), and when $\tau^*/\tilde s \le 1$ what they do claim is even more exaggerated (S4: `r v("exaggeration", "Bonferroni", "S4", 1)` for Bonferroni against `r v("exaggeration", "Unadjusted", "S4", 1)`).
+* M1 behaves like the unadjusted procedure in every scenario (RMSE `r v("rmse", "M1", "S5")`, coverage `r v("coverage", "M1", "S5", 3)` in S5).
+* M2 and M4 have a much smaller RMSE when $\tau^*/\tilde s$ is small (S1: `r v("rmse", "M4", "S1", 3)` against `r v("rmse", "Unadjusted", "S1", 3)`) and coverage close to 95%. Their claim rates adapt to the data: almost no claims when the effects can't be told apart from noise (S1), and close to the unadjusted rate when they are well separated (S3, S6). In S2--S7, S9 and S10, at most `r sprintf("%.1f", 100 * max(avg_tab("type_s")[c("M2", "M4"), c("S2", "S3", "S4", "S5", "S6", "S7", "S9", "S10")]))`% of their claims have the wrong sign. With $\mu^* = 0.2$, M4 is much better than M2: in S4 it claims `r v("claim_rate", "M4", "S4")` of the schools with almost no wrong signs and an RMSE of `r v("rmse", "M4", "S4", 3)`, while M2 claims `r v("claim_rate", "M2", "S4")` with an RMSE of `r v("rmse", "M2", "S4", 3)`.
+* M4 has the smallest RMSE in the STAR-like S9 (`r v("rmse", "M4", "S9", 3)`, against `r v("rmse", "M2", "S9", 3)` for M2) and in S10 (`r v("rmse", "M4", "S10", 3)`, against `r v("rmse", "M2", "S10", 3)` for M2 and `r v("rmse", "M3", "S10", 3)` for M3).
+* M3 has the smallest RMSE only in the sparse S8 (`r v("rmse", "M3", "S8", 3)`), and in all other scenarios its intervals cover less than 95% (`r v("coverage", "M3", "S4")` to `r v("coverage", "M3", "S3")`).
+* In the sparse S8, `r v("type_s", "Unadjusted", "S8")` of the unadjusted claims are wrong. Bonferroni and BH control their error rates, and M2 and M4 have Type S rates of `r v("type_s", "M2", "S8")`--`r v("type_s", "M4", "S8")` and underestimate the claimed effects (exaggeration ratio `r v("exaggeration", "M4", "S8")`).
+
+The gray dashes in the RMSE panel are a benchmark for S1--S6: the RMSE of the best possible estimator, the posterior mean if $\mu^*$ and $\tau^*$ were known, which is $\{J^{-1} \sum_j (1 - B_j^*) s_j^2\}^{1/2}$ with $B_j^* = s_j^2/(s_j^2 + \tau^{*2})$. M4's RMSE is within `r round(100 * max((avg_tab("rmse")["M4", 1:6] / oracle - 1)[c(2, 3, 5, 6)]))`% of it when $\tau^*/\tilde s \ge 1$, so there, having to learn $\mu$ and $\tau$ from the data costs almost nothing. When $\tau^*/\tilde s = 0.25$ (S1, S4) the gap is `r round(100 * min((avg_tab("rmse")["M4", 1:6] / oracle - 1)[c(1, 4)]))`--`r round(100 * max((avg_tab("rmse")["M4", 1:6] / oracle - 1)[c(1, 4)]))`%, since with so little signal the uncertainty about $\tau$ itself costs something.
+
+```{r fig-sim, fig.width = 7.5, fig.height = 4.2, fig.align = "center", fig.cap = "Simulation results (500 replications per scenario): average claim rate, Type S rate (over the replications with at least one claim; not shown when fewer than 30 replications have claims), RMSE and coverage of the 95\\% intervals (BH has none), with $\\pm 1.96$ Monte Carlo standard errors. S1--S3: $\\mu^* = 0$; S4--S6: $\\mu^* = 0.2$; $\\tau^*/\\tilde s = 0.25, 1, 2$ within each group; S7: non-normal; S8: sparse; S9: STAR-like; S10: harmful minority. Type S rates above 0.15 are shown by an arrow with their value. Unadjusted, Bonferroni and BH all use $\\hat\\theta_j = y_j$, so they have the same RMSE. Gray dashes (RMSE, S1--S6): the oracle that knows $\\mu^*$ and $\\tau^*$. \\label{fig:sim}"}
+# 2 x 2 panels, room on top for the legend
+par(mfrow = c(2, 2), mar = c(3.3, 4, 0.5, 1), oma = c(0, 0, 1.5, 0), cex = 0.7,
+    mgp = c(2.2, 0.7, 0))
+plot_measure("claim_rate", "Claim rate", c(0, 0.8))
+plot_measure("type_s", "Type S rate", c(0, 0.15))   # zoomed: most rates are below 0.05
+plot_measure("rmse", "RMSE", c(0, 0.26))
+segments(1:6 - 0.4, oracle, 1:6 + 0.4, oracle, col = "gray50", lwd = 1.5)   # oracle RMSE
+plot_measure("coverage", "Coverage", c(0.75, 1), ref = 0.95)
+proc_legend()
+```
+
+The averages in Figure \ref{fig:sim} hide how the claims add up, so Figure \ref{fig:tradeoff} counts them: the average number of correct and wrong claims per data set. A good procedure is in the top left corner, with many correct claims and few wrong ones. In S5, the unadjusted procedure makes `r sprintf("%.1f", n_correct["Unadjusted", "S5"])` correct and `r sprintf("%.2f", n_wrong["Unadjusted", "S5"])` wrong claims per data set, M4 makes `r sprintf("%.1f", n_correct["M4", "S5"])` correct and `r sprintf("%.2f", n_wrong["M4", "S5"])` wrong ones, and Bonferroni only `r sprintf("%.1f", n_correct["Bonferroni", "S5"])` correct ones. So there M4 gets the power of the unadjusted procedure with about half its errors, while Bonferroni gets rid of the errors by getting rid of almost all the claims. In S6 the trade-off is less one-sided: M4 makes `r sprintf("%.1f", n_correct["M4", "S6"])` correct claims against `r sprintf("%.1f", n_correct["Unadjusted", "S6"])`, and BH has half as many wrong claims as M4 (`r sprintf("%.2f", n_wrong["BH", "S6"])` against `r sprintf("%.2f", n_wrong["M4", "S6"])`), at the price of fewer correct ones (`r sprintf("%.1f", n_correct["BH", "S6"])`). The STAR-like S9 is in between: M4 makes `r sprintf("%.1f", n_correct["M4", "S9"])` correct and `r sprintf("%.2f", n_wrong["M4", "S9"])` wrong claims, the unadjusted procedure `r sprintf("%.1f", n_correct["Unadjusted", "S9"])` and `r sprintf("%.2f", n_wrong["Unadjusted", "S9"])`, and BH `r sprintf("%.1f", n_correct["BH", "S9"])` and `r sprintf("%.2f", n_wrong["BH", "S9"])`. So in the settings closest to STAR, M4 gives up a few correct claims to halve the wrong ones, while Bonferroni and BH give up many more. In S4 M4 is the only procedure that can claim most schools (`r sprintf("%.0f", n_correct["M4", "S4"])` correct claims), since it learns that almost all effects are close to 0.2. In the sparse S8, on the other hand, the unadjusted procedure makes almost as many wrong claims (`r sprintf("%.1f", n_wrong["Unadjusted", "S8"])`) as correct ones (`r sprintf("%.1f", n_correct["Unadjusted", "S8"])`).
+
+```{r fig-tradeoff, fig.width = 7.5, fig.height = 3.9, fig.align = "center", fig.cap = "Average number of correct claims against average number of wrong claims per simulated data set (79 schools), by scenario and procedure. Top left is best: many correct claims, few wrong ones. Note that the axes differ between panels. \\label{fig:tradeoff}"}
+# Panel titles (all plotmath, so in the same font)
+scen_titles <- list(
+  S1 = quote(paste("S1: ", mu^"*" == 0, ", ", tau^"*" / tilde(s) == 0.25)),
+  S2 = quote(paste("S2: ", mu^"*" == 0, ", ", tau^"*" / tilde(s) == 1)),
+  S3 = quote(paste("S3: ", mu^"*" == 0, ", ", tau^"*" / tilde(s) == 2)),
+  S4 = quote(paste("S4: ", mu^"*" == 0.2, ", ", tau^"*" / tilde(s) == 0.25)),
+  S5 = quote(paste("S5: ", mu^"*" == 0.2, ", ", tau^"*" / tilde(s) == 1)),
+  S6 = quote(paste("S6: ", mu^"*" == 0.2, ", ", tau^"*" / tilde(s) == 2)),
+  S7 = quote(paste("S7: non-normal")), S8 = quote(paste("S8: sparse")),
+  S9 = quote(paste("S9: STAR-like")), S10 = quote(paste("S10: harmful minority")))
+par(mfrow = c(2, 5), mar = c(3.3, 3.3, 1.8, 0.6), oma = c(0, 0, 1.5, 0), cex = 0.6,
+    mgp = c(2, 0.6, 0))
+for (k in colnames(n_correct)) {
+  plot(n_wrong[, k], n_correct[, k], pch = proc_pch, cex = c(rep(1.2, 6), 1.5), col = proc_cols,
+       xlim = c(0, 1.1 * max(n_wrong[, k])), ylim = c(0, 1.1 * max(n_correct[, k])),
+       xlab = "wrong claims", ylab = "correct claims", main = scen_titles[[k]], cex.main = 1)
+}
+proc_legend()
+```
+
+```{r tab-sim}
+# Matrix formatted to 2 decimals
+fmt <- function(m) matrix(sprintf("%.2f", m), nrow(m), dimnames = dimnames(m))
+exag <- fmt(avg_tab("exaggeration"))
+exag[n_def("exaggeration") < min_def] <- "--"   # too few replications with claims
+tab_sim <- data.frame(
+  Measure = c("P(any wrong claim)", rep("", 6), "Exaggeration ratio", rep("", 6)),
+  Procedure = rep(procedures, 2),
+  rbind(fmt(avg_tab("any_wrong")), exag),
+  check.names = FALSE)
+knitr::kable(tab_sim, format = "latex", booktabs = TRUE, row.names = FALSE, linesep = "",
+             caption = "Probability that at least one claim is wrong (over all 500 replications), and exaggeration ratio (averaged over the replications with at least one claim; --: fewer than 30 such replications), by procedure and scenario.")
+```
+
+## Pairwise comparisons
+
+```{r tab-pairs}
+sp <- res$sim_pairs
+pair_procs <- c("Unadjusted", "Bonferroni", "BH", "M4")
+sp$procedure <- factor(sp$procedure, levels = pair_procs)
+# Average share of pairs claimed, and of wrong orders among the claims
+pc <- tapply(sp$claimed, list(sp$scenario, sp$procedure), mean)
+pw <- tapply(sp$wrong, list(sp$scenario, sp$procedure), mean, na.rm = TRUE)
+n_pw <- tapply(!is.na(sp$wrong), list(sp$scenario, sp$procedure), sum)  # replications with claims
+pct <- function(x) sprintf("%.1f", 100 * x)   # as a percentage
+tab_pairs <- data.frame(Scenario = rownames(pc),
+                        tau_ratio = c("0.25", "1", "2", sprintf("%.1f", 0.37 / s_tilde)))
+# Claimed and wrong columns per procedure (-- when fewer than 30 replications have claims)
+for (p in pair_procs) {
+  tab_pairs[[paste(p, "claimed")]] <- pct(pc[, p])
+  tab_pairs[[paste(p, "wrong")]] <- ifelse(n_pw[, p] < min_def, "--", pct(pw[, p]))
+}
+knitr::kable(tab_pairs, format = "latex", booktabs = TRUE, row.names = FALSE, linesep = "",
+             escape = FALSE,
+             col.names = c("Scenario", "$\\tau^*/\\tilde s$", "Unadj.", "wrong", "Bonf.",
+                           "wrong", "BH", "wrong", "M4", "wrong"),
+             caption = "Pairwise comparisons $\\theta_j - \\theta_k$ in the normal scenarios with $\\mu^* = 0.2$ and in the STAR-like S9. For each procedure: percentage of the 3,081 pairs that are claimed (95\\% interval excludes 0, or rejected by BH), and percentage of the claimed pairs that are in the wrong order (--: fewer than 30 replications with claimed pairs).")
+```
+
+Ranking schools means comparing pairs, so for S4--S6 and S9 all $J(J-1)/2 = 3{,}081$ differences $\theta_j - \theta_k$ are looked at as well. The classical procedure claims an order when $|y_j - y_k| > z\, (s_j^2 + s_k^2)^{1/2}$, with $z = 1.96$ (unadjusted) or $z = z_{1 - 0.05/(2 \cdot 3081)} = `r sprintf("%.2f", z_bonf_pairs)`$ (Bonferroni over the 3,081 pairs), BH is applied to the p-values of the 3,081 differences, and M4 claims an order when $P(\theta_j > \theta_k \mid y) > 0.975$ or $< 0.025$, estimated by the share of draws with $\theta_j > \theta_k$. Table \ref{tab:tab-pairs} gives the results. In S4 the true differences are tiny compared with their standard errors: the unadjusted procedure orders `r pct(pc["S4", "Unadjusted"])`% of the pairs, and `r pct(pw["S4", "Unadjusted"])`% of these are in the wrong order, while Bonferroni and M4 (almost) never claim. In S6 the differences are large: M4 orders `r pct(pc["S6", "M4"])`% of the pairs with `r pct(pw["S6", "M4"])`% wrong, nearly as many as the unadjusted procedure (`r pct(pc["S6", "Unadjusted"])`%, `r pct(pw["S6", "Unadjusted"])`% wrong), while Bonferroni orders only `r pct(pc["S6", "Bonferroni"])`% and BH `r pct(pc["S6", "BH"])`%. In the STAR-like S9, M4 orders `r pct(pc["S9", "M4"])`% of the pairs with `r pct(pw["S9", "M4"])`% wrong, against `r pct(pc["S9", "Unadjusted"])`% with `r pct(pw["S9", "Unadjusted"])`% wrong for the unadjusted procedure and `r pct(pc["S9", "BH"])`% with `r pct(pw["S9", "BH"])`% wrong for BH. This is the same pattern as Gelman, Hill and Yajima's (2012) simulation of the eight schools, but with far more pairs.
+
+## Discussion
+
+### Bonferroni and BH guarantees {-}
+
+When every $\theta_j \neq 0$, no null hypothesis is true, so no rejection can be a false one: the family-wise error rate and the FDR are 0 for every procedure, adjusted or not. The guarantees of Bonferroni and BH then hold, but they say nothing about the errors that matter here, wrong signs and exaggerated sizes. In practice both do lower the Type S rate and $P$(at least one wrong), but only by making far fewer claims (S5: `r v("claim_rate", "Bonferroni", "S5")` for Bonferroni against `r v("claim_rate", "M4", "S5")` for M4, whose Type S rate is still only about 1%). In the sparse S8, about $0.9 \times 79 \approx 71$ nulls are true, which is a lot. Bonferroni makes at least one wrong claim in only `r v("any_wrong", "Bonferroni", "S8", 3)` of the replications ($\le 0.05$), and the FDR of BH, the share of wrong claims counted as 0 when there are no claims, is `r sprintf("%.3f", fdr_bh_S8)` (MCSE `r sprintf("%.3f", fdr_bh_S8_se)`), right at its bound $\alpha J_0/J \approx 0.05 \times 0.9 = 0.045$. (The Type S rate in Figure \ref{fig:sim} is a bit higher, `r v("type_s", "BH", "S8", 3)`, because it leaves out the replications without claims.) So the guarantees only say something when many effects are exactly zero, which is the situation they were built for.
+
+### Independent priors don't help {-}
+
+Under M1 the posterior of $\theta_j$ depends only on $y_j$, through a fixed shrinkage factor $A^2/(A^2 + s_j^2) \approx 1/(1 + 0.24^2) \approx 0.95$. Nothing in it depends on how many schools there are or how spread out they are, so it can't react to the multiplicity, and it behaves like the unadjusted procedure. A smaller $A$ would shrink more, but by an amount fixed in advance instead of learned from the data. As $A \to \infty$, $A^2/(A^2 + s_j^2) \to 1$ and $A^2 s_j^2/(A^2 + s_j^2) \to s_j^2$, so the posterior approaches $N(y_j, s_j^2)$, and its 95% intervals approach the unadjusted confidence intervals.
+
+### When learning the common mean matters {-}
+
+When $\mu^* = 0$, M2 and M4 are almost identical (RMSE within `r sprintf("%.3f", max(abs(avg_tab("rmse")["M2", 1:3] - avg_tab("rmse")["M4", 1:3])))`), and M3 is close to them in S1 but slightly worse in S2 and S3. When $\mu^* = 0.2$, learning $\mu$ matters a lot when $\tau^*/\tilde s$ is small (S4: RMSE `r v("rmse", "M4", "S4", 3)` against `r v("rmse", "M2", "S4", 3)` for M2 and `r v("rmse", "M3", "S4", 3)` for M3), moderately at $\tau^*/\tilde s = 1$ (S5: `r v("rmse", "M4", "S5", 3)` against `r v("rmse", "M2", "S5", 3)`, and nearly twice as many claims), and little at $\tau^*/\tilde s = 2$ (S6: `r v("rmse", "M4", "S6", 3)` against `r v("rmse", "M2", "S6", 3)`), as the bias $-B_j \mu^*$ of M2 predicts. The predictions of Section \ref{sec:predictions} held, except that M2's coverage didn't drop in S4 (`r v("coverage", "M2", "S4", 3)`), although its shrinkage toward 0 was expected to lower it. The reason is that M2 doesn't only shrink toward 0, it also learns a larger $\tau$: to a model centered at 0, effects around 0.2 with a small spread look like effects around 0 with a spread of about $(\mu^{*2} + \tau^{*2})^{1/2} \approx 0.21$, so its intervals get wider and still cover. The same thing shows up on STAR (Section \ref{sec:pooling}).
+
+### The horseshoe outside sparse problems {-}
+
+The horseshoe expects most effects to be close to 0 and a few to be large, and it has no common mean. In the non-sparse scenarios most effects are moderate, so it takes them for noise. This means that it usually has one of the lowest claim rates, and a coverage noticeably too low in all of the non-sparse scenarios, since it incorrectly shrinks the effects down to 0 when they're close to it. This also shows up in the RMSE, where it is middle of the pack in the non-sparse settings. In the sparse S8, which is the setting it's made for, it has the lowest RMSE, a coverage of `r v("coverage", "M3", "S8", 3)`, much closer to 95%, and a Type S rate of `r v("type_s", "M3", "S8", 3)`, the lowest of them all.
+
+### Robustness to non-normal effects {-}
+
+```{r group-coverage}
+# M4's Coverage by Group of Schools in S7 and S10 (200 Data Sets Each)
+# Share p_main of schools from N(mean_main, sd_main^2), the rest from N(mean_other, sd_other^2)
+group_coverage <- function(p_main, mean_main, sd_main, mean_other, sd_other, R = 200) {
+  cov_main <- cov_other <- NULL
+  for (r in 1:R) {
+    main <- runif(J) < p_main
+    theta <- ifelse(main, rnorm(J, mean_main, sd_main), rnorm(J, mean_other, sd_other))
+    b <- bayes_summary(fit_M4(rnorm(J, theta, s), s)$theta)
+    covered <- b$lower <= theta & theta <= b$upper
+    cov_main <- c(cov_main, covered[main])
+    cov_other <- c(cov_other, covered[!main])
+  }
+  c(main = mean(cov_main), other = mean(cov_other))
+}
+set.seed(702)
+cov_S7 <- group_coverage(0.9, 0.2, 0.1, 0.2, 1)
+cov_S10 <- group_coverage(0.85, 0.25, 0.1, -0.25, 0.1)
+```
+
+In S7, M4 is the most robust: lowest RMSE (`r v("rmse", "M4", "S7", 3)`, against a close `r v("rmse", "M3", "S7", 3)` for M3 and `r v("rmse", "M2", "S7", 3)` for M2), coverage `r v("coverage", "M4", "S7", 3)` (very close to 95%), and the most claims (`r v("claim_rate", "M4", "S7")`) with a Type S rate below 1%. Both components have mean 0.2, which M4 learns, and since 90% of the schools are close to 0.2, pulling them toward it is good, while M2 shrinks toward 0 and M3 has no common mean. On the other hand though, its normal prior over-shrinks the 10% of far schools. These far schools also raise the single $\tau$, which shrinks every school less: better for the far schools, worse for the others.
+
+S10 is harder for a normal model, since its minority of schools is centered away from the rest. M4 still has the smallest RMSE (`r v("rmse", "M4", "S10", 3)`, against `r v("rmse", "M2", "S10", 3)` for M2 and `r v("rmse", "M3", "S10", 3)` for M3), about as many claims as the unadjusted procedure (`r v("claim_rate", "M4", "S10", 3)` against `r v("claim_rate", "Unadjusted", "S10", 3)`, a difference within Monte Carlo error) and a Type S rate of `r sprintf("%.1f", 100 * avg_tab("type_s")["M4", "S10"])`%, but its coverage drops to `r v("coverage", "M4", "S10", 3)`. Splitting the coverage by group, in 200 more data sets per scenario, shows where the misses are: M4's intervals cover `r round(100 * cov_S10["main"])`% of the majority schools but only `r round(100 * cov_S10["other"])`% of the minority in S10, and `r round(100 * cov_S7["main"])`% of the near schools but only `r round(100 * cov_S7["other"])`% of the far ones in S7. So M4 held up overall in both non-normal scenarios, but the schools whose intervals it gets wrong are exactly the ones unlike the rest, like school 73.
+
+# Student-level model: Gibbs sampler and Stan {#sec:H}
+
+The school-level models only use $(\hat\delta_j, s_j)$. The hierarchical model can also be fitted to the 5,871 students directly, which is the kind of multilevel model Gelman, Hill and Yajima (2012) use to explain partial pooling:
+$$\begin{aligned}
+Y_{ij} \mid \gamma, \delta, \sigma^2 &\stackrel{\text{ind}}{\sim} N(\gamma_j + \delta_j T_{ij}, \sigma^2), & \gamma_j \mid \mu_\gamma, \tau_\gamma &\stackrel{\text{iid}}{\sim} N(\mu_\gamma, \tau_\gamma^2), & \delta_j \mid \mu_\delta, \tau_\delta &\stackrel{\text{iid}}{\sim} N(\mu_\delta, \tau_\delta^2), \\
+\mu_\gamma, \mu_\delta &\stackrel{\text{iid}}{\sim} N(0, A^2), & \tau_\gamma \sim C_+(0, 1),\ \tau_\delta &\sim C_+(0, c), & 1/\sigma^2 &\sim \text{Gamma}(1/2, 1/2),
+\end{aligned}$$
+with $A = 1$, $c = 0.5$, the $\gamma_j$ independent of the $\delta_j$, and all hyperparameters independent a priori. This is model (H). The priors on $\mu_\delta$ and $\tau_\delta$ are those of M4, $\tau_\gamma$ gets the scale 1 since the school means of a standardized score can't vary much more than the scores themselves, and the Gamma(1/2, 1/2) prior on the precision is weak, worth one observation with variance 1. (H) is fitted twice, with a Gibbs sampler written from scratch and with Stan (Carpenter et al., 2017), to check that both give the same posterior and to see which one is more efficient.
+
+```{r H-data}
+# Student-Level Data for Both Samplers
+school_id <- as.integer(factor(star$school))  # schools coded 1..J
+y_all <- star$math                            # Y_ij
+small_all <- star$small                       # T_ij
+N <- nrow(star)
+
+n_j <- tabulate(school_id)
+n1_j <- as.vector(tapply(small_all, school_id, sum))
+sumY_j <- as.vector(tapply(y_all, school_id, sum))
+sumY1_j <- as.vector(tapply(y_all * small_all, school_id, sum))
+```
+
+```{r H-gibbs}
+# Gibbs Sampler for (H), with Metropolis-within-Gibbs Steps for the Taus
+
+# Log full conditional of tau up to a constant (logs since tau^(-79) overflows below tau = 1e-4)
+log_cond_tau <- function(tau, x, mu, scale) {
+  -log(1 + tau^2 / scale^2) - length(x) * log(tau) - sum((x - mu)^2) / (2 * tau^2)
+}
+
+gibbs_H <- function(n_iter, mu_g, mu_d, tau_g, tau_d, sigma2, step = 0.1) {
+  gamma <- delta <- numeric(J)
+  out <- matrix(NA, n_iter, 5 + 2 * J)     # one row per iteration
+  colnames(out) <- c("mu_g", "mu_d", "tau_g", "tau_d", "sigma",
+                     paste0("gamma[", 1:J, "]"), paste0("delta[", 1:J, "]"))
+  accepted <- c(tau_g = 0, tau_d = 0)      # number of accepted MH proposals
+  for (iter in 1:n_iter) {
+    # 1. (gamma_j, delta_j) jointly, school by school: bivariate normal
+    prior_prec <- diag(1 / c(tau_g^2, tau_d^2))          # D^{-1}
+    for (j in 1:J) {
+      XtX <- matrix(c(n_j[j], n1_j[j], n1_j[j], n1_j[j]), 2, 2)
+      XtY <- c(sumY_j[j], sumY1_j[j])
+      post_cov <- solve(prior_prec + XtX / sigma2)
+      post_mean <- post_cov %*% (prior_prec %*% c(mu_g, mu_d) + XtY / sigma2)
+      # Bivariate normal draw: mean + L z, with L L' = post_cov and z ~ N(0, I)
+      draw <- post_mean + t(chol(post_cov)) %*% rnorm(2)
+      gamma[j] <- draw[1]
+      delta[j] <- draw[2]
+    }
+    # 2. mu_g and mu_d: normal, J "observations" with sd tau and a N(0, A^2) prior
+    prec <- J / tau_g^2 + 1 / A^2
+    mu_g <- rnorm(1, mean = (sum(gamma) / tau_g^2) / prec, sd = sqrt(1 / prec))
+    prec <- J / tau_d^2 + 1 / A^2
+    mu_d <- rnorm(1, mean = (sum(delta) / tau_d^2) / prec, sd = sqrt(1 / prec))
+    # 3. sigma^2: 1 / sigma^2 ~ Gamma(1/2 + N/2, 1/2 + RSS/2)
+    rss <- sum((y_all - gamma[school_id] - delta[school_id] * small_all)^2)
+    sigma2 <- 1 / rgamma(1, shape = 0.5 + N / 2, rate = 0.5 + rss / 2)
+    # 4. tau_g and tau_d: random-walk MH with N(tau, step^2) proposals, proposals <= 0 rejected
+    proposal <- tau_g + step * rnorm(1)
+    if (proposal > 0 && log(runif(1)) <
+        log_cond_tau(proposal, gamma, mu_g, 1) - log_cond_tau(tau_g, gamma, mu_g, 1)) {
+      tau_g <- proposal
+      accepted["tau_g"] <- accepted["tau_g"] + 1
+    }
+    proposal <- tau_d + step * rnorm(1)
+    if (proposal > 0 && log(runif(1)) <
+        log_cond_tau(proposal, delta, mu_d, c_cauchy) - log_cond_tau(tau_d, delta, mu_d, c_cauchy)) {
+      tau_d <- proposal
+      accepted["tau_d"] <- accepted["tau_d"] + 1
+    }
+    out[iter, ] <- c(mu_g, mu_d, tau_g, tau_d, sqrt(sigma2), gamma, delta)
+  }
+  list(draws = out, accept_rate = accepted / n_iter)
+}
+```
+
+```{r H-run, eval = FALSE}
+# Run Both Samplers (about 1.5 minutes; output saved and loaded below)
+# Dispersed starting values, the same for both samplers
+inits <- list(
+  list(mu_g = -1,   mu_d = -1,   tau_g = 0.1, tau_d = 0.05, sigma2 = 0.25),
+  list(mu_g = 1,    mu_d = 1,    tau_g = 2,   tau_d = 2,    sigma2 = 4),
+  list(mu_g = -0.5, mu_d = 0.5,  tau_g = 0.5, tau_d = 0.2,  sigma2 = 1),
+  list(mu_g = 0.5,  mu_d = -0.5, tau_g = 1,   tau_d = 1,    sigma2 = 2)
+)
+
+# Gibbs: 4 chains of 6,000 iterations; the first 1,000 are burn-in
+set.seed(702)
+n_iter <- 6000
+burn_in <- 1000
+gibbs_draws <- array(NA, dim = c(n_iter - burn_in, 4, 5 + 2 * J))  # iter x chain x param
+gibbs_accept <- matrix(NA, 4, 2)
+gibbs_time <- 0
+for (ch in 1:4) {
+  st <- inits[[ch]]
+  # Elapsed seconds of the chain
+  time_ch <- system.time(
+    run <- gibbs_H(n_iter, st$mu_g, st$mu_d, st$tau_g, st$tau_d, st$sigma2)
+  )["elapsed"]
+  gibbs_time <- gibbs_time + time_ch
+  gibbs_draws[, ch, ] <- run$draws[(burn_in + 1):n_iter, ]   # drop the burn-in
+  gibbs_accept[ch, ] <- run$accept_rate
+}
+dimnames(gibbs_draws)[[3]] <- colnames(run$draws)
+
+# Stan: 4 chains of 3,000 iterations, the first 1,000 are warm-up
+stan_data <- list(N = N, J = J, school = school_id, small = small_all, y = y_all)
+# Starting gamma and delta at the chain's mu_g and mu_d
+stan_inits <- lapply(inits, function(st) c(st, list(gamma = rep(st$mu_g, J),
+                                                     delta = rep(st$mu_d, J))))
+stan_fit <- stan(file = "stan/H.stan", data = stan_data, chains = 4, iter = 3000,
+                 warmup = 1000, init = stan_inits, seed = 702, refresh = 0)
+stan_time <- sum(get_elapsed_time(stan_fit))   # warm-up + sampling, all chains
+pars <- dimnames(gibbs_draws)[[3]]             # same parameters, same order
+stan_draws <- as.array(stan_fit, pars = pars)  # iter x chain x param
+
+# Summaries, ESS, R-hat and MCSEs from rstan::monitor (burn-in already dropped)
+mon_gibbs <- as.data.frame(monitor(gibbs_draws, warmup = 0, print = FALSE))
+mon_stan <- as.data.frame(monitor(stan_draws, warmup = 0, print = FALSE))
+
+# MCSE of the sd by the delta method: MCSE of the mean of (x - mean(x))^2, divided by 2 sd
+mcse_sd <- function(draws) {
+  dev2 <- sweep(draws, 3, apply(draws, 3, mean))^2   # (x - mean(x))^2, parameter by parameter
+  monitor(dev2, warmup = 0, print = FALSE)[, "se_mean"] / (2 * apply(draws, 3, sd))
+}
+
+# P(delta_j < 0 | data) per school
+p_neg_H <- apply(stan_draws[, , paste0("delta[", 1:J, "]")] < 0, 3, mean)
+
+saveRDS(list(mon_gibbs = mon_gibbs, mon_stan = mon_stan,
+             trace_gibbs = gibbs_draws[, , c("mu_d", "tau_d")],
+             trace_stan = stan_draws[, , c("mu_d", "tau_d")],
+             gibbs_time = gibbs_time, stan_time = stan_time,
+             gibbs_accept = gibbs_accept,
+             n_divergent = get_num_divergent(stan_fit), p_neg_H = p_neg_H,
+             mcse_sd_gibbs = mcse_sd(gibbs_draws), mcse_sd_stan = mcse_sd(stan_draws)),
+        "results/model_H_results.rds")
+# R and package versions
+writeLines(capture.output(print(sessionInfo(), locale = FALSE)), "results/session_info.txt")
+```
+
+```{r H-load}
+# Results of the Two Samplers
+resH <- readRDS("results/model_H_results.rds")
+mg <- resH$mon_gibbs     # monitor() summary of the Gibbs draws (one row per parameter)
+ms <- resH$mon_stan      # same for Stan
+# Parameters compared in Figure 4: mu_d, tau_d, sigma and the 79 delta_j
+cmp_pars <- c("mu_d", "tau_d", "sigma", paste0("delta[", 1:J, "]"))
+# Column of each summary in the monitor() output, and the column of its MCSE
+summ_col <- c(Mean = "mean", SD = "sd", `2.5% quantile` = "2.5%",
+              `97.5% quantile` = "97.5%")
+mcse_col <- c(Mean = "se_mean", SD = "MCSE_SD", `2.5% quantile` = "MCSE_Q2.5",
+              `97.5% quantile` = "MCSE_Q97.5")
+# z = (Gibbs - Stan) / sqrt(MCSE_Gibbs^2 + MCSE_Stan^2): one column per summary
+z_all <- sapply(names(summ_col), function(k) {
+  (mg[cmp_pars, summ_col[k]] - ms[cmp_pars, summ_col[k]]) /
+    sqrt(mg[cmp_pars, mcse_col[k]]^2 + ms[cmp_pars, mcse_col[k]]^2)
+})
+# SD column: monitor's MCSE_SD version kept for the text, then the squared-deviation MCSE
+z_sd_monitor <- z_all[, "SD"]
+z_all[, "SD"] <- (mg[cmp_pars, "sd"] - ms[cmp_pars, "sd"]) /
+  sqrt(resH$mcse_sd_gibbs[cmp_pars]^2 + resH$mcse_sd_stan[cmp_pars]^2)
+# Basic ESS of Stan's draws of the delta_j (above the number of draws when anticorrelated)
+ess_stan_delta <- ms[paste0("delta[", 1:J, "]"), "n_eff"]
+n_draws_gibbs <- prod(dim(resH$trace_gibbs)[1:2])   # iterations x chains
+n_draws_stan <- prod(dim(resH$trace_stan)[1:2])
+# Bulk ESS and run times (seconds)
+ess_md <- c(mg["mu_d", "Bulk_ESS"], ms["mu_d", "Bulk_ESS"])     # ESS of mu_delta
+ess_td <- c(mg["tau_d", "Bulk_ESS"], ms["tau_d", "Bulk_ESS"])   # ESS of tau_delta
+ess_min <- c(min(mg$Bulk_ESS), min(ms$Bulk_ESS))               # smallest ESS
+times <- c(resH$gibbs_time, resH$stan_time)                    # Gibbs, Stan
+```
+
+## Gibbs sampler {#sec:gibbs}
+
+The sampler updates in turn (1) $(\gamma_j, \delta_j)$ jointly for each school, (2) $\mu_\gamma$ and $\mu_\delta$, (3) $\sigma^2$, (4) $\tau_\gamma$ and $\tau_\delta$. With $\beta_j = (\gamma_j, \delta_j)^\top$, $m_0 = (\mu_\gamma, \mu_\delta)^\top$, $D = \text{diag}(\tau_\gamma^2, \tau_\delta^2)$ and $X_j$ the $n_j \times 2$ design matrix of school $j$ with rows $(1, T_{ij})$, the full conditionals are conjugate updates (normal linear regression with known variance for $\beta_j$, normal mean with the $\delta_j$ as observations for $\mu_\delta$, normal precision for $1/\sigma^2$), except for $\tau_\delta$ (prior times the $J$ normal densities of the $\delta_j$):
+$$\beta_j \mid \cdot \sim N_2\big(\Psi_j^{-1}(D^{-1} m_0 + X_j^\top Y_j / \sigma^2),\ \Psi_j^{-1}\big), \quad \Psi_j = D^{-1} + X_j^\top X_j / \sigma^2,$$
+with $X_j^\top X_j = \big(\begin{smallmatrix} n_j & n_{1j} \\ n_{1j} & n_{1j} \end{smallmatrix}\big)$ and $X_j^\top Y_j = \big(\sum_i Y_{ij}, \sum_{i: T_{ij} = 1} Y_{ij}\big)^\top$;
+$$\mu_\delta \mid \cdot \sim N\Big(\frac{\sum_j \delta_j / \tau_\delta^2}{J/\tau_\delta^2 + 1/A^2},\ \frac{1}{J/\tau_\delta^2 + 1/A^2}\Big); \qquad \frac{1}{\sigma^2} \,\Big|\, \cdot \sim \text{Gamma}\Big(\frac{1 + N}{2},\ \frac{1 + \sum_{i,j} (Y_{ij} - \gamma_j - \delta_j T_{ij})^2}{2}\Big);$$
+$$\pi(\tau_\delta \mid \cdot) \propto \frac{1}{1 + \tau_\delta^2 / c^2}\, \tau_\delta^{-J} \exp\Big\{-\frac{\sum_j (\delta_j - \mu_\delta)^2}{2 \tau_\delta^2}\Big\},$$
+and the same for $\mu_\gamma$ and $\tau_\gamma$ with the $\gamma_j$ and the scale 1 instead of $c$. $\gamma_j$ and $\delta_j$ are updated together because they are strongly correlated a posteriori: they are estimated by $\bar Y_{0j}$ and $\bar Y_{1j} - \bar Y_{0j}$, which share $\bar Y_{0j}$, so their sampling correlation is $-\{n_{1j}/(n_{0j} + n_{1j})\}^{1/2}$, about $`r sprintf("%.1f", -sqrt(median(n1) / (median(n1) + median(n0))))`$ for a typical school, and updating them one at a time would mix slowly. The last conditional is not a standard distribution, so $\tau_\gamma$ and $\tau_\delta$ are updated with a random-walk Metropolis--Hastings step: the proposal is $\tilde\tau \sim N(\tau, 0.1^2)$, accepted with probability $\min\{1, \pi(\tilde\tau \mid \cdot) / \pi(\tau \mid \cdot)\}$ (0 if $\tilde\tau \le 0$), with the ratio computed on the log scale since $\tau^{-J}$ overflows for $\tau$ below about $10^{-4}$. The step 0.1 gives acceptance rates of `r round(min(resH$gibbs_accept), 2)`--`r round(max(resH$gibbs_accept), 2)`, near the 0.44 that is optimal for a one-dimensional random walk (Gelman, Roberts and Gilks, 1996). Each Gibbs step leaves the posterior invariant and each MH step leaves its full conditional invariant, so the Metropolis-within-Gibbs chain has the posterior as invariant distribution. All conditional densities are positive, so the chain is irreducible and aperiodic, and its averages converge to posterior expectations.
+
+## Stan
+
+The Stan model is in `stan/H.stan`. It uses the centered parametrization, which writes the model exactly as above. The non-centered version is better when the groups carry little information, but here each school has 34 to 138 students, so the data dominate each $\delta_j$ and the centered form is the natural one (Betancourt and Girolami, 2015); the absence of divergent transitions below is consistent with that. The residual variance is declared as the parameter `sigma2` with `sigma2 ~ inv_gamma(0.5, 0.5)`, which is the same as $1/\sigma^2 \sim \text{Gamma}(1/2, 1/2)$, and since the prior is put directly on a declared parameter, no Jacobian adjustment is needed. $\sigma = \sqrt{\sigma^2}$ is only computed for reporting.
+
+
+## Agreement of the two samplers
+
+Both samplers run 4 chains from the same dispersed starting values ($\mu_\gamma, \mu_\delta$ from $-1$ to 1, $\tau_\delta$ from 0.05 to 2, $\sigma^2$ from 0.25 to 4): the Gibbs sampler for 6,000 iterations with 1,000 of burn-in (`r format(n_draws_gibbs, big.mark = ",")` draws), Stan for 3,000 with 1,000 of warm-up (`r format(n_draws_stan, big.mark = ",")` draws). These run lengths give both samplers a smallest bulk ESS above 1,500 (Table \ref{tab:tab-diag}), so the MCSE of every posterior mean is below 2.6% of its posterior sd. To see whether the differences between the two are just Monte Carlo error, each one is divided by its standard error $\sqrt{\text{MCSE}^2_{\text{Gibbs}} + \text{MCSE}^2_{\text{Stan}}}$, giving the `r length(z_all)` $z$-scores of Figure \ref{fig:agree}. If both samplers target the same posterior, these are roughly $N(0, 1)$ (Markov chain CLT), so about 5% should fall beyond $\pm 1.96$. For the means and quantiles this holds. For example, for the means specifically, `r sprintf("%.1f", 100 * mean(abs(z_all[, "Mean"]) > 1.96))`% are beyond $\pm 1.96$. For the SDs, the usual MCSEs give `r sum(abs(z_sd_monitor) > 1.96)` of `r nrow(z_all)` beyond $\pm 1.96$, far more than 5%. Its MCSE of the SD is based on the ESS of the draws and of their uncentered squares, which is too optimistic for Stan: its draws of the $\delta_j$ are anticorrelated (median ESS `r format(round(median(ess_stan_delta)), big.mark = ",")` from `r format(n_draws_stan, big.mark = ",")` draws), but their squared deviations are not. Computing the MCSE of each SD from the squared deviations $(x - \bar x)^2$ instead (the MCSE of their mean, divided by $2\,\text{sd}$), `r sum(abs(z_all[, "SD"]) > 1.96)` of `r nrow(z_all)` are beyond $\pm 1.96$, in line with Monte Carlo error, so the two samplers agree on the SDs too. Figure \ref{fig:agree} uses these MCSEs for the SDs.
+
+```{r fig-agree, fig.width = 7.5, fig.height = 1.9, fig.align = "center", fig.cap = "Gibbs sampler versus Stan for model (H): $z$-scores of the differences of the posterior mean, standard deviation and 2.5\\% and 97.5\\% quantiles, i.e. (Gibbs $-$ Stan) divided by $\\sqrt{\\text{MCSE}^2_{\\text{Gibbs}} + \\text{MCSE}^2_{\\text{Stan}}}$, for $\\mu_\\delta$, $\\tau_\\delta$, $\\sigma$ (orange, first three) and the 79 $\\delta_j$ (black), with the lines $\\pm 1.96$. The MCSE of each SD is computed from the squared deviations (see text). \\label{fig:agree}"}
+par(mfrow = c(1, 4), mar = c(3.5, 3.5, 2, 0.5), cex = 0.6, mgp = c(2, 0.6, 0))
+# Orange for the three hyperparameters, black for the delta_j
+pt_col <- ifelse(seq_along(cmp_pars) <= 3, "#D55E00", "black")
+for (k in names(summ_col)) {
+  plot(z_all[, k], pch = 19, cex = 0.6, ylim = c(-5, 5), col = pt_col,
+       xlab = "parameter", ylab = "z", main = k)
+  abline(h = c(-1.96, 1.96), lty = 2)
+}
+```
+
+## Diagnostics
+
+Figure \ref{fig:diag} and Table \ref{tab:tab-diag} summarize the diagnostics. For both samplers the four chains overlap from the first kept draw, and every $\hat R$ is at most `r sprintf("%.3f", max(mg$Rhat, ms$Rhat))`. The Gibbs draws of $\mu_\delta$ are nearly independent, but those of $\tau_\delta$ are autocorrelated up to about lag 20, while Stan's draws are close to independent. The Gibbs sampler updates $\tau_\delta$ given the $\delta_j$ and the $\delta_j$ given $\tau_\delta$, and since the two depend on each other, each step can only move a little; Stan moves all 163 parameters together, guided by the gradient of the log posterior. Per second of sampling (not counting the time Stan takes to compile the model), Stan is about `r round((ess_td / times)[2] / (ess_td / times)[1])` times more efficient for $\tau_\delta$ and about as efficient for $\mu_\delta$; per draw, its ESS for $\tau_\delta$ is `r round((ess_td[2] / n_draws_stan) / (ess_td[1] / n_draws_gibbs))` times that of the Gibbs sampler, but each draw takes longer. Stan reported `r resH$n_divergent` divergent transitions, so there is no sign of a region of the posterior that it couldn't explore.
+
+```{r fig-diag, fig.width = 7.5, fig.height = 3, fig.align = "center", fig.cap = "Traceplots (the 4 chains overlaid, after burn-in or warm-up) and autocorrelation functions (chain 1) of $\\mu_\\delta$ and $\\tau_\\delta$. Top: Gibbs sampler; bottom: Stan. \\label{fig:diag}"}
+par(mfrow = c(2, 4), mar = c(3.5, 3.5, 2, 0.5), cex = 0.6, mgp = c(2, 0.6, 0))
+# One transparent colour per chain
+chain_cols <- adjustcolor(c("black", "#E69F00", "#56B4E9", "#009E73"), alpha.f = 0.35)
+par_label <- list(mu_d = quote(mu[delta]), tau_d = quote(tau[delta]))   # axis and title labels
+for (sampler in c("Gibbs", "Stan")) {
+  tr <- if (sampler == "Gibbs") resH$trace_gibbs else resH$trace_stan
+  # Traceplots, one line per chain
+  for (p in c("mu_d", "tau_d")) {
+    matplot(tr[, , p], type = "l", lty = 1, lwd = 0.5, col = chain_cols, xlab = "iteration",
+            ylab = par_label[[p]], main = bquote(bold(.(sampler) ~ "trace of" ~ .(par_label[[p]]))))
+  }
+  # ACF of chain 1 up to lag 30
+  for (p in c("mu_d", "tau_d")) {
+    acf(tr[, 1, p], lag.max = 30, main = "", ylim = c(-0.2, 1), ylab = "autocorrelation")
+    title(bquote(bold(.(sampler) ~ "ACF of" ~ .(par_label[[p]]))))
+  }
+}
+```
+
+```{r tab-diag}
+tab_diag <- data.frame(
+  Sampler = c("Gibbs", "Stan"),
+  Draws = format(c(n_draws_gibbs, n_draws_stan), big.mark = ","),
+  `Max $\\hat R$` = sprintf("%.3f", c(max(mg$Rhat), max(ms$Rhat))),
+  `Min ESS` = round(ess_min),
+  `Time (s)` = round(times, 1),
+  `ESS/s $\\mu_\\delta$` = round(ess_md / times),
+  `ESS/s $\\tau_\\delta$` = round(ess_td / times),
+  Divergent = c("--", resH$n_divergent),
+  check.names = FALSE)
+knitr::kable(tab_diag, format = "latex", booktabs = TRUE, row.names = FALSE, linesep = "",
+             escape = FALSE,
+             caption = "Diagnostics of the two samplers for model (H), over all 163 parameters ($\\gamma_j$, $\\delta_j$, $\\mu_\\gamma$, $\\mu_\\delta$, $\\tau_\\gamma$, $\\tau_\\delta$, $\\sigma$). ESS is the bulk effective sample size.")
+```
+
+# Application to STAR {#sec:star}
+
+```{r star-fits}
+# Classical Analysis and M1-M4 on the STAR Estimates
+y_star <- est$delta_hat    # y_j = delta_hat_j, with known sd s_j
+j73 <- which(est$school == 73)   # position of school 73 in the table
+treated_73 <- star$math[star$school == 73 & star$small == 1]   # its 24 treated scores
+control_73 <- star$math[star$school == 73 & star$small == 0]   # and 40 control scores
+ord <- order(y_star)             # schools from lowest to highest delta_hat
+
+set.seed(702)
+fits_C <- classical(y_star, s)
+fit1 <- fit_M1(y_star, s)
+fit2 <- fit_M2(y_star, s, n_draws = 4000)
+fit4 <- fit_M4(y_star, s, n_draws = 4000)
+# M3: 4 chains from dispersed tau^2 starts, 1,000 kept draws each
+m3_chains <- lapply(c(0.01, 0.1, 1, 10), function(t2) fit_M3(y_star, s, n_draws = 1000,
+                                                             tau2_start = t2))
+# Pooled chains
+fit3 <- list(theta = do.call(rbind, lapply(m3_chains, function(ch) ch$theta)),
+             tau = unlist(lapply(m3_chains, function(ch) ch$tau)))
+# M3 diagnostics (array iterations x chains x parameters)
+m3_array <- array(NA, dim = c(1000, 4, J + 1))
+for (ch in 1:4) m3_array[, ch, ] <- cbind(m3_chains[[ch]]$theta, m3_chains[[ch]]$tau)
+mon_m3 <- monitor(m3_array, warmup = 0, print = FALSE)
+
+# Estimates, intervals and claims of every procedure
+star_fits <- c(fits_C, list(M1 = fit1, M2 = bayes_summary(fit2$theta),
+                            M3 = bayes_summary(fit3$theta),
+                            M4 = bayes_summary(fit4$theta)))
+
+# Model (H) of Section 5 (Stan run): posterior means and 95% intervals of the delta_j
+dpar <- paste0("delta[", 1:J, "]")   # names of the delta_j in the Stan output
+star_fits$H <- list(est = resH$mon_stan[dpar, "mean"],
+                    lower = resH$mon_stan[dpar, "2.5%"],
+                    upper = resH$mon_stan[dpar, "97.5%"])
+star_fits$H$claim <- star_fits$H$lower > 0 | star_fits$H$upper < 0
+```
+
+```{r star-claims-table}
+# Table: Positive and Negative Claims, mu and tau
+# "mean [2.5%, 97.5%]" of a vector of posterior draws
+post_text <- function(x) sprintf("%.2f [%.2f, %.2f]", mean(x), quantile(x, 0.025),
+                                 quantile(x, 0.975))
+# Same, from a row of a monitor() summary (model H)
+mon_text <- function(mon, par) sprintf("%.2f [%.2f, %.2f]", mon[par, "mean"],
+                                       mon[par, "2.5%"], mon[par, "97.5%"])
+claims_tab <- data.frame(
+  Procedure = sub("^H$", "(H)", names(star_fits)),
+  Positive = sapply(star_fits, function(f) sum(f$claim & f$est > 0)),
+  Negative = sapply(star_fits, function(f) sum(f$claim & f$est < 0)),
+  mu = c("", "", "", "", "", "", post_text(fit4$mu), mon_text(resH$mon_stan, "mu_d")),
+  tau = c("", "", "", "", post_text(fit2$tau), post_text(fit3$tau), post_text(fit4$tau),
+          mon_text(resH$mon_stan, "tau_d")),
+  row.names = names(star_fits)   # so that claims_tab["M4", ...] works
+)
+
+# Claims Near the Cutoff: P(delta_j > 0 | y) under M4 from 100,000 Draws
+set.seed(702)
+p_pos <- colMeans(fit_M4(y_star, s, n_draws = 1e5)$theta > 0)
+near <- order(abs(p_pos - 0.975))[1:3]   # the three schools closest to the cutoff 0.975
+
+# Which Scenario of Section 4 the STAR Estimates Look Like
+# Moment estimate of tau from Var(y_j) = tau^2 + s_j^2
+tau_mom <- sqrt(var(y_star) - mean(s^2))
+# Estimates standardized by their sd under a normal scenario, sqrt(tau^2 + s_j^2)
+z_star <- (y_star - mean(y_star)) / sqrt(tau_mom^2 + s^2)
+```
+
+```{r star-compare-H}
+# M4 versus (H): Differences Between the Posteriors of the delta_j
+diff_mean <- star_fits$M4$est - star_fits$H$est
+j_maxdiff <- which.max(abs(diff_mean))
+sd_ratio <- apply(fit4$theta, 2, sd) / resH$mon_stan[dpar, "sd"]   # M4 sd / H sd
+# Control mean of each school (= gamma_hat_j) and its posterior mean under (H)
+ctrl_mean <- as.vector(tapply(star$math[star$small == 0], star$school[star$small == 0], mean))
+gamma_H <- resH$mon_stan[paste0("gamma[", 1:J, "]"), "mean"]
+
+# How Much M4 Pools: Posterior Mean of B_j = s_j^2 / (s_j^2 + tau^2)
+B_post <- sapply(s, function(sj) mean(sj^2 / (sj^2 + fit4$tau^2)))
+```
+
+```{r star-pairs}
+# Confidently Ordered Pairs of Schools
+star_pairs <- list(Unadjusted = pairs_classical(y_star, s, qnorm(0.975)),
+                   BH = pairs_BH(y_star, s),
+                   Bonferroni = pairs_classical(y_star, s, z_bonf_pairs),
+                   M4 = pairs_M4(fit4$theta))
+n_pairs <- sapply(star_pairs, function(pc) sum(pc$claim))
+
+# Ranks under M4
+# Rank of every school in every draw (1 = largest effect), and its median and 95% interval
+rank_draws <- t(apply(fit4$theta, 1, function(x) rank(-x)))
+rank_q <- apply(rank_draws, 2, quantile, probs = c(0.025, 0.5, 0.975))
+p_first <- colMeans(rank_draws == 1)   # share of draws in which each school is ranked first
+j22 <- which(est$school == 22)
+j1 <- which(est$school == 1)
+```
+
+## Classical analysis
+
+Figure \ref{fig:star} (first two panels) shows the estimates with the unadjusted and Bonferroni intervals. The unadjusted procedure declares `r sum(fits_C$Unadjusted$claim)` schools significant, Bonferroni `r sum(fits_C$Bonferroni$claim)` and BH `r sum(fits_C$BH$claim)`. In each case, school 73 is the only negative one.
+
+```{r fig-star, fig.width = 7.5, fig.height = 4, fig.align = "center", fig.cap = "STAR schools, ordered by $\\hat\\delta_j$ (bottom: lowest), in the style of Figure 1 of Gelman, Hill and Yajima (2012). Unadjusted and Bonferroni: $\\hat\\delta_j$ with 95\\% intervals; M1--M4 and (H): posterior means and central 95\\% intervals. Black: claimed (the interval excludes 0), gray: not claimed, with the number of claims in each title. School 73 is in red. \\label{fig:star}"}
+panel_fits <- list(Unadjusted = fits_C$Unadjusted, Bonferroni = fits_C$Bonferroni,
+                   M1 = star_fits$M1, M2 = star_fits$M2, M3 = star_fits$M3,
+                   M4 = star_fits$M4, `(H)` = star_fits$H)
+xlim <- range(fits_C$Bonferroni$lower, fits_C$Bonferroni$upper)   # same axis for all
+# oma: room for the common axis labels
+par(mfrow = c(1, 7), mar = c(2.5, 0.4, 2, 0.4), oma = c(1.2, 1.5, 0, 0), cex = 0.6,
+    mgp = c(2, 0.6, 0))
+for (nm in names(panel_fits)) {
+  f <- panel_fits[[nm]]
+  col <- ifelse(f$claim, "black", "gray70")   # black if claimed
+  col[j73] <- "red"
+  plot(NA, xlim = xlim, ylim = c(1, J), yaxt = "n", xlab = "", ylab = "",
+       main = paste0(nm, ": ", sum(f$claim)))
+  abline(v = 0, col = "gray70")               # zero line behind the intervals
+  segments(f$lower[ord], 1:J, f$upper[ord], 1:J, col = col[ord])
+  points(f$est[ord], 1:J, pch = 19, cex = 0.45, col = col[ord])
+  if (nm == "Unadjusted") text(f$upper[j73], 1, "73", pos = 4, col = "red")
+}
+mtext("effect of small classes (control-group sd)", side = 1, outer = TRUE, line = 0, cex = 0.6)
+mtext("schools, ordered by classical estimate", side = 2, outer = TRUE, line = 0.3, cex = 0.6)
+```
+
+## Bayesian analyses
+
+M1--M4 are fitted with $y_j = \hat\delta_j$ and known $s_j$ (Figure \ref{fig:star}, Table \ref{tab:tab-claims}). M2 and M4 use 4,000 exact draws, M3 uses 4 chains of 1,000 kept draws from dispersed starting values of $\tau^2$ ($\hat R \le `r sprintf("%.3f", max(mon_m3[, "Rhat"]))`$, smallest ESS `r round(min(mon_m3[, "Bulk_ESS"]))`), and (H) is the Stan run of Section \ref{sec:H}. M4 makes `r claims_tab["M4", "Positive"]` positive claims, but this count sits on the cutoff: computed from 100,000 exact draws, the three schools closest to it have $P(\delta_j > 0 \mid y) = `r sprintf("%.3f", p_pos[near[1]])`$, `r sprintf("%.3f", p_pos[near[2]])` and `r sprintf("%.3f", p_pos[near[3]])` (schools `r est$school[near[1]]`, `r est$school[near[2]]` and `r est$school[near[3]]`), against the 0.975 needed for a claim, so the count could just as well be one more or one less. Under M4 and (H), the posterior means of the $\delta_j$ differ by at most `r sprintf("%.2f", max(abs(diff_mean)))` (school `r est$school[j_maxdiff]`), and the posterior sds by at most `r round(100 * max(abs(sd_ratio - 1)))`%. This is expected: M4 uses only $(\hat\delta_j, s_j)$, which is what the student data say about $\delta_j$ when $\gamma_j$ is left free and $\sigma$ is known, and (H) does estimate $\sigma$, but from 5,871 students (`r sprintf("%.3f", resH$mon_stan["sigma", "mean"])`, against $\hat\sigma_{\text{OLS}} = `r sprintf("%.3f", sigma_ols)`$). The small differences come from (H) also shrinking the $\gamma_j$. School `r est$school[j_maxdiff]` has the highest control mean of all 79 schools (`r sprintf("%.2f", ctrl_mean[j_maxdiff])`), (H) pulls its $\gamma_j$ down to `r sprintf("%.2f", gamma_H[j_maxdiff])`, and since $\delta_j$ is the treated mean minus $\gamma_j$, its $\delta_j$ goes up. Across the schools, the more (H) pulls $\gamma_j$ down, the higher $\delta_j$ is under (H) compared with M4 (correlation `r sprintf("%.2f", -cor(diff_mean, ctrl_mean - gamma_H))`).
+
+```{r tab-claims}
+names(claims_tab)[4:5] <- c("$\\mu$", "$\\tau$")
+knitr::kable(claims_tab, format = "latex", booktabs = TRUE, row.names = FALSE, linesep = "",
+             escape = FALSE,
+             caption = "STAR data: number of schools claimed positive and negative by each procedure, and posterior mean [95\\% interval] of $\\mu$ and $\\tau$ where the model has them. For (H) these are $\\mu_\\delta$ and $\\tau_\\delta$; M3's $\\tau$ is the global scale of the horseshoe.")
+```
+
+## Amount of pooling {#sec:pooling}
+
+Figure \ref{fig:pooling} shows what partial pooling does to the STAR estimates. Under M4 every school moves toward the common mean $E[\mu \mid y] = `r sprintf("%.2f", mean(fit4$mu))`$ (a), but not by the same amount: the posterior mean of the shrinkage factor $B_j$ goes from `r sprintf("%.2f", min(B_post))` for the most precise school to `r sprintf("%.2f", max(B_post))` for the least precise one, and is largest for the schools with the fewest treated students (b), as predicted in Section \ref{sec:predictions}. So the schools that move the most are the ones with the fewest students, whose estimates are the least trustworthy, and since schools move by different amounts, some swap places (the crossing lines in (a)). Panel (c) shows that the posterior of $\tau$ is driven by the data, not the prior: it's concentrated between `r sprintf("%.2f", quantile(fit4$tau, 0.025))` and `r sprintf("%.2f", quantile(fit4$tau, 0.975))` under M4, where the prior is nearly flat, and (H) gives almost the same (Section \ref{sec:robust} also changes the prior, with no effect). M2 gives a larger $\tau$ (`r sprintf("%.2f", mean(fit2$tau))`), for the reason seen in the simulation: without a common mean, it reads effects around `r sprintf("%.2f", mean(fit4$mu))` with an sd of `r sprintf("%.2f", mean(fit4$tau))` as effects around 0 with an sd of about $(`r sprintf("%.2f", mean(fit4$mu))`^2 + `r sprintf("%.2f", mean(fit4$tau))`^2)^{1/2} = `r sprintf("%.2f", sqrt(mean(fit4$mu)^2 + mean(fit4$tau)^2))`$. So M2 shrinks less, but toward 0, which is why it claims fewer schools than M4 (Table \ref{tab:tab-claims}).
+
+```{r fig-pooling, fig.width = 7.5, fig.height = 2.8, fig.align = "center", fig.cap = "Partial pooling on STAR. (a) Each school's classical estimate joined to its M4 posterior mean; the dashed line is $E[\\mu \\mid y]$. (b) Posterior mean of the shrinkage factor $B_j = s_j^2/(s_j^2 + \\tau^2)$ against the number of treated students $n_{1j}$. (c) Posterior densities of the between-school sd $\\tau$ under M2, M4 and (H), and its $C_+(0, 0.5)$ prior. School 73 is in red. \\label{fig:pooling}"}
+par(mfrow = c(1, 3), mar = c(3.5, 3.5, 2, 0.5), cex = 0.6, mgp = c(2, 0.6, 0))
+col73 <- ifelse(1:J == j73, "red", "gray40")
+# (a) Slope chart: classical estimate (left) to M4 posterior mean (right)
+plot(NA, xlim = c(-0.15, 1.1), ylim = range(y_star), xaxt = "n", xlab = "",
+     ylab = "effect (control-group sd)",
+     main = "(a) Classical estimate to M4")
+axis(1, at = c(0, 1), labels = c("classical", "M4"))
+segments(0, y_star, 1, star_fits$M4$est, col = col73)
+text(0, y_star[j73], "73", pos = 2, col = "red")
+abline(h = mean(fit4$mu), lty = 2)
+# (b) Shrinkage factor against the number of treated students
+plot(est$n1[-j73], B_post[-j73], pch = 19, col = "gray40", xlab = "treated students",
+     ylab = "shrinkage factor", main = "(b) Shrinkage factor under M4")
+points(est$n1[j73], B_post[j73], pch = 19, col = "red")   # school 73 last, on top
+text(est$n1[j73], B_post[j73], "73", pos = 4, col = "red")
+# (c) Posterior densities of tau, and the half-Cauchy prior
+tau_H <- as.vector(resH$trace_stan[, , "tau_d"])   # the 8,000 Stan draws of tau_delta
+dens <- list(M2 = density(fit2$tau), M4 = density(fit4$tau), H = density(tau_H))
+tg <- seq(0, 1, by = 0.001)
+plot(tg, 2 / (pi * c_cauchy * (1 + tg^2 / c_cauchy^2)), type = "l", lty = 2, col = "gray50",
+     ylim = c(0, max(sapply(dens, function(d) max(d$y)))), xlab = expression(tau),
+     ylab = "density", main = "(c) Between-school sd")
+lines(dens$M2, col = "#009E73")
+lines(dens$M4, col = "#D55E00")
+lines(dens$H, col = "black")
+legend("topright", legend = c("M2", "M4", "(H)", "prior"), lty = c(1, 1, 1, 2),
+       col = c("#009E73", "#D55E00", "black", "gray50"), bty = "n")
+```
+
+## The simulation scenario closest to STAR {#sec:scenario}
+
+The STAR mean is `r sprintf("%.2f", mean(y_star))`, close to $\mu^* = 0.2$. Under a normal scenario $\text{Var}(\hat\delta_j) = \tau^2 + s_j^2$, so $\tau \approx \{\text{var}(\hat\delta) - \overline{s^2}\}^{1/2} = `r sprintf("%.2f", tau_mom)`$ and $\tau/\tilde s \approx `r sprintf("%.1f", tau_mom / s_tilde)`$ (M4 gives the same, Table \ref{tab:tab-claims}). Standardized by $(\tau^2 + s_j^2)^{1/2}$, only `r sum(abs(z_star) > 2)` estimates are beyond $\pm 2$ (about 4 expected under normality) and none beyond $\pm 3$, school 73 included ($`r sprintf("%.1f", z_star[j73])`$). The tails are a bit heavier than normal, though (Figure \ref{fig:qq}: three schools at $|z| \approx 2.8$ and a tight middle; Shapiro--Wilk $p = `r sprintf("%.2f", shapiro.test(z_star)$p.value)`$), so STAR is somewhere between the normal scenarios and S7, but without the 8 or so outlying schools of S7 or S8. Among the normal scenarios of Section \ref{sec:sim}, the closest are S6 ($\tau^*/\tilde s = 2$) and S5 ($\tau^*/\tilde s = 1$), and S9 was built to match STAR directly. In S9, the unadjusted procedure (and M1, which behaves the same) made at least one wrong claim in `r v("any_wrong", "Unadjusted", "S9")` of the replications and exaggerated its claims by `r v("exaggeration", "Unadjusted", "S9", 1)`. Bonferroni and BH rarely made a wrong claim but claimed far fewer schools (`r v("claim_rate", "Bonferroni", "S9")` and `r v("claim_rate", "BH", "S9")` of them, against `r v("claim_rate", "Unadjusted", "S9")`). M4 had the smallest RMSE, coverage `r v("coverage", "M4", "S9", 3)`, a Type S rate of `r sprintf("%.1f", 100 * avg_tab("type_s")["M4", "S9"])`%, and claimed `r v("claim_rate", "M4", "S9")` of the schools; M2 claimed fewer (`r v("claim_rate", "M2", "S9")`) and M3's intervals covered only `r v("coverage", "M3", "S9", 3)` of the true effects. The same holds in S5 and S6, and M4 also did best in the two non-normal scenarios. So the M4 and (H) results above are the most trustworthy, with the caveat of Section \ref{sec:robust}.
+
+```{r fig-qq, fig.width = 3.6, fig.height = 3, fig.align = "center", fig.cap = "STAR estimates standardized by $(\\tau^2 + s_j^2)^{1/2}$, with the moment estimate of $\\tau$, against normal quantiles. The dashed line is the identity; school 73 is in red. \\label{fig:qq}"}
+par(mar = c(3.5, 3.5, 0.5, 0.5), cex = 0.7, mgp = c(2, 0.6, 0))
+qq <- qqnorm(z_star, pch = 19, cex = 0.7, col = ifelse(1:J == j73, "red", "black"), main = "",
+             xlab = "normal quantile", ylab = "standardized estimate")
+text(qq$x[j73], qq$y[j73], "73", pos = 4, col = "red")
+abline(0, 1, lty = 2)
+```
+
+## School 73 {#sec:school73}
+
+School 73 has $\hat\delta_{73} = `r sprintf("%.2f", y_star[j73])`$ with $s_{73} = `r sprintf("%.3f", s[j73])`$. All three classical procedures declare it significant. The Bayesian models shrink it toward the other schools: the posterior mean is $`r sprintf("%.2f", star_fits$M2$est[j73])`$ under M2, $`r sprintf("%.2f", star_fits$M3$est[j73])`$ under M3, $`r sprintf("%.2f", star_fits$M4$est[j73])`$ under M4 and $`r sprintf("%.2f", star_fits$H$est[j73])`$ under (H), but all their 95% intervals still exclude 0 (under (H), $P(\delta_{73} < 0 \mid \text{data}) `r if (resH$p_neg_H[j73] > 0.999) "> 0.999" else paste("=", sprintf("%.3f", resH$p_neg_H[j73]))`$). M3 shrinks it the least, since the horseshoe lets a single school have a large effect. The difference is not driven by a few unusual students either: a rank-based (Wilcoxon) test of school 73's treated against control scores gives $p = `r signif(wilcox.test(treated_73, control_73)$p.value, 1)`$. So the data clearly support that the small-class students of school 73 did worse than its regular-class students. But this doesn't imply that a smaller class led to worse learning there. In each arm the students are in one or two classrooms, often with a single teacher, so $\delta_{73}$ also contains the difference between these particular teachers, the composition of these classrooms before any teaching, and classroom-level events. Students in the same classroom share all of these, so they are not independent, and $s_{73}$, computed as if 64 independent students had been observed, is probably too small, so even this difference is less certain than it looks. So, $\tau_\delta$ doesn't only measure how the effect of class size varies between schools, but it also includes the variation of teacher and classroom effects. The same is true of every school, not only school 73, and the next section looks at how much this matters.
+
+## Robustness of the STAR results {#sec:robust}
+
+```{r robust}
+# Robustness of the M4 Results on STAR
+# Summary of one M4 fit: positive and negative claims, mu, tau, and school 73
+m4_summary <- function(f) {
+  b <- bayes_summary(f$theta)
+  c(pos = sum(b$claim & b$est > 0), neg = sum(b$claim & b$est < 0), mu = mean(f$mu),
+    tau = mean(f$tau), est73 = b$est[j73], lower73 = b$lower[j73], upper73 = b$upper[j73])
+}
+
+# (a) Other priors (global A and c_cauchy changed, then reset)
+prior_res <- NULL
+for (cc in c(0.25, 0.5, 1)) {
+  for (AA in c(0.5, 1, 2)) {
+    A <- AA
+    c_cauchy <- cc
+    set.seed(702)
+    prior_res <- rbind(prior_res, m4_summary(fit_M4(y_star, s, n_draws = 4000)))
+  }
+}
+A <- 1
+c_cauchy <- 0.5
+
+# (b) Standard errors from each school's own variances (Welch) instead of the common sigma
+s_welch <- sapply(est$school, function(sc) {
+  y1 <- star$math[star$school == sc & star$small == 1]
+  y0 <- star$math[star$school == sc & star$small == 0]
+  sqrt(var(y1) / length(y1) + var(y0) / length(y0))
+})
+set.seed(702)
+welch_res <- m4_summary(fit_M4(y_star, s_welch, n_draws = 4000))
+# Residual sd of each school around its two arm means (2 means estimated per school)
+res_sd <- tapply(residuals(fit_ols), star$school, function(r) sqrt(sum(r^2) / (length(r) - 2)))
+
+# (c) Classmates not independent: every s_j multiplied by sqrt(design effect)
+deff <- c(1, 1.5, 2, 3)
+deff_res <- t(sapply(deff, function(d) {
+  set.seed(702)
+  # design effect 1: the main M4 fit
+  f <- if (d == 1) fit4 else fit_M4(y_star, s * sqrt(d), n_draws = 4000)
+  c(m4_summary(f), pairs = sum(pairs_M4(f$theta)$claim))
+}))
+```
+
+Three choices behind the STAR results could matter: the priors, one residual sd for all schools, and treating classmates as independent. M4 is refitted with each of them changed.
+
+Priors. With the scale of the half-Cauchy prior on $\tau$ halved or doubled ($c = 0.25$ or 1) and the prior sd of $\mu$ halved or doubled ($A = 0.5$ or 2), $E[\mu \mid y]$ stays between `r sprintf("%.3f", min(prior_res[, "mu"]))` and `r sprintf("%.3f", max(prior_res[, "mu"]))`, $E[\tau \mid y]$ between `r sprintf("%.3f", min(prior_res[, "tau"]))` and `r sprintf("%.3f", max(prior_res[, "tau"]))`, M4 makes `r paste(unique(range(prior_res[, "pos"])), collapse = " to ")` positive claims, and school 73 stays at $`r sprintf("%.2f", max(prior_res[, "est73"]))`$ to $`r sprintf("%.2f", min(prior_res[, "est73"]))`$. With 79 schools the data dominate these priors.
+
+Unequal residual variances. The common $\hat\sigma_{\text{OLS}}$ is only an approximation: the residual sds of the schools range from `r sprintf("%.2f", min(res_sd))` to `r sprintf("%.2f", max(res_sd))`. With standard errors computed from each school's own two variances (Welch), which differ from the pooled $s_j$ by factors of `r sprintf("%.2f", min(s_welch / s))` to `r sprintf("%.2f", max(s_welch / s))`, M4 makes `r welch_res["pos"]` positive claims instead of `r claims_tab["M4", "Positive"]`, and school 73 is at $`r sprintf("%.2f", welch_res["est73"])`$ $[`r sprintf("%.2f", welch_res["lower73"])`, `r sprintf("%.2f", welch_res["upper73"])`]$. So the number of claims moves by a couple of schools, but school 73 doesn't.
+
+Classmates. The biggest unknown is the one raised for school 73: the students of an arm share one or two classrooms. With an intraclass correlation $\rho$ within classrooms of $m$ students, the variance of a school's estimate is multiplied by about the design effect $1 + (m - 1)\rho$, and with 15 to 25 students per class even $\rho = 0.05$ gives a design effect of about 2. Table \ref{tab:tab-deff} refits M4 with every $s_j$ multiplied by the square root of the design effect. At 2, M4 makes only `r deff_res[deff == 2, "pos"]` positive claims, school 73's interval includes 0, and only `r deff_res[deff == 2, "pairs"]` pairs are confidently ordered; at 3, $\tau$ drops to `r sprintf("%.2f", deff_res[deff == 3, "tau"])` and no pair is ordered. The data can't tell these apart: $\text{Var}(\hat\delta_j) = \tau^2 + \text{DEFF} \cdot s_j^2$, and since the $s_j$ only range from `r sprintf("%.2f", min(s))` to `r sprintf("%.2f", max(s))`, a larger design effect with a smaller $\tau$ fits about as well. So the school-level claims, school 73 included, and the size of $\tau$ all hold only if classmates are close to independent. The average effect hardly moves: $E[\mu \mid y]$ stays between `r sprintf("%.3f", min(deff_res[, "mu"]))` and `r sprintf("%.3f", max(deff_res[, "mu"]))` in Table \ref{tab:tab-deff}.
+
+```{r tab-deff}
+tab_deff <- data.frame(
+  `Design effect` = deff,
+  `Positive claims` = deff_res[, "pos"],
+  `Negative claims` = deff_res[, "neg"],
+  `$E[\\mu \\mid y]$` = sprintf("%.2f", deff_res[, "mu"]),
+  `$E[\\tau \\mid y]$` = sprintf("%.2f", deff_res[, "tau"]),
+  `School 73` = sprintf("$%.2f$ [$%.2f$, $%.2f$]", deff_res[, "est73"], deff_res[, "lower73"],
+                        deff_res[, "upper73"]),
+  `Ordered pairs` = deff_res[, "pairs"],
+  check.names = FALSE)
+knitr::kable(tab_deff, format = "latex", booktabs = TRUE, row.names = FALSE, linesep = "",
+             escape = FALSE,
+             caption = "M4 on STAR with every standard error $s_j$ multiplied by the square root of a design effect, for classmates who are not independent (1: independent, as in the rest of the report). School 73: posterior mean [95\\% interval]; ordered pairs: out of 3,081, as in Section \\ref{sec:ranking}.")
+```
+
+## Ranking schools {#sec:ranking}
+
+Out of the 3,081 pairs, `r n_pairs["Unadjusted"]` are confidently ordered by the unadjusted classical procedure, `r n_pairs["BH"]` by BH, `r n_pairs["Bonferroni"]` by Bonferroni and `r n_pairs["M4"]` by M4 (Figure \ref{fig:ranking}a--d, in the style of Figures 5 and 7 of Gelman, Hill and Yajima, 2012). In their comparison of U.S. states, the true differences are large relative to their standard errors, and the FDR correction over-corrects. The STAR-like scenario S9 shows what these orders are worth here (Table \ref{tab:tab-pairs}): `r pct(pw["S9", "M4"])`% of M4's ordered pairs were in the wrong order, against `r pct(pw["S9", "Unadjusted"])`% for the unadjusted procedure, `r pct(pw["S9", "BH"])`% for BH and `r pct(pw["S9", "Bonferroni"])`% for Bonferroni. So M4 orders about `r round(n_pairs["M4"] / n_pairs["Bonferroni"])` times as many pairs as Bonferroni and `r sprintf("%.1f", n_pairs["M4"] / n_pairs["BH"])` times as many as BH, while getting only `r pct(pw["S9", "M4"])`% of them wrong in S9: the corrections over-correct, as for the U.S. states. The unadjusted procedure orders even more pairs, but more of them wrong, so it under-corrects. Like everything in Section \ref{sec:robust}, this assumes independent classmates: with a design effect of 2, M4 orders only `r deff_res[deff == 2, "pairs"]` pairs.
+
+Pairs only say which of two schools is ahead. The ranks under M4 (Figure \ref{fig:ranking}e) show how uncertain the whole order is: the median width of a school's 95% rank interval is `r round(median(rank_q[3, ] - rank_q[1, ]))` places out of 79. Even the extremes are not certain. School 73 is ranked last in `r round(100 * mean(rank_draws[, j73] == J))`% of the draws, and school 1, the highest classical estimate (`r sprintf("%.2f", y_star[j1])`), is ranked first in only `r round(100 * p_first[j1])`%. School 22 is ranked first more often (`r round(100 * p_first[j22])`%), since its estimate is almost as high (`r sprintf("%.2f", y_star[j22])`) but more precise ($s_j = `r sprintf("%.2f", s[j22])`$ against `r sprintf("%.2f", s[j1])`), so it's shrunk less. So a district could be told which schools are probably near the top or the bottom, but not much more than that.
+
+```{r fig-ranking, fig.width = 7.5, fig.height = 5.6, fig.align = "center", fig.cap = "Ranking the STAR schools. (a)--(d) Confidently ordered pairs, with the schools ordered by classical estimate on both axes (lowest at the bottom left): a cell is dark blue if the school on the x-axis is confidently above the school on the y-axis, and light blue if it is confidently below. (e) Posterior median and 95\\% interval of each school's rank under M4 (1 = largest effect); schools 1, 22 and 73 are labelled, and school 73 is in red. \\label{fig:ranking}"}
+# Matrix of confident orders in classical order: (j, k) = 1 if j above k, -1 if below
+pair_matrix <- function(pc) {
+  M <- matrix(0, J, J)
+  M[cbind(jj, kk)] <- pc$claim * sign(pc$est)
+  M[cbind(kk, jj)] <- -pc$claim * sign(pc$est)
+  M[ord, ord]
+}
+# Four square panels on top, rank plot below
+layout(matrix(c(1, 2, 3, 4, 5, 5, 5, 5), 2, byrow = TRUE), heights = c(1, 1))
+par(mar = c(2.5, 2.5, 2, 0.5), cex = 0.6, mgp = c(1.3, 0.5, 0))
+for (i in 1:4) {
+  image(1:J, 1:J, pair_matrix(star_pairs[[i]]), col = c("#56B4E9", "white", "#0072B2"),
+        breaks = c(-1.5, -0.5, 0.5, 1.5), axes = FALSE,
+        xlab = "school", ylab = "compared with school",
+        main = paste0("(", letters[i], ") ", names(star_pairs)[i], ": ", n_pairs[i], " pairs"))
+  box()
+}
+par(mar = c(3.5, 3.5, 2, 0.5))
+rank_col <- ifelse(ord == j73, "red", "black")
+plot(1:J, rank_q[2, ord], ylim = c(J, 1), pch = 19, cex = 0.6, col = rank_col,
+     xlab = "schools, ordered by classical estimate", ylab = "rank under M4",
+     main = "(e) Posterior ranks under M4")
+segments(1:J, rank_q[1, ord], 1:J, rank_q[3, ord], col = rank_col)
+# Labels for 73 (above its interval), 1 and 22 (below theirs)
+lab <- match(c(j73, j1, j22), ord)   # their positions on the x-axis
+text(lab[1], rank_q[1, j73], "73", pos = 3, cex = 0.9, col = "red")
+text(lab[2:3], rank_q[3, c(j1, j22)], est$school[c(j1, j22)], pos = 1, cex = 0.9)
+```
+
+## Sub-sampling and over-sampling school 73
+
+```{r star-resampling}
+# Sub-Sampling and Over-Sampling School 73
+
+# Posterior summaries for the resampling table
+summary_73 <- function(f, y, s) {
+  c(delta_hat = y[j73], s73 = unname(s[j73]),
+    post_mean = mean(f$theta[, j73]), post_sd = sd(f$theta[, j73]),
+    B73 = mean(s[j73]^2 / (s[j73]^2 + f$tau^2)),   # posterior mean of B_73
+    mu_mean = mean(f$mu), mu_sd = sd(f$mu),
+    tau_mean = mean(f$tau), tau_sd = sd(f$tau),
+    other_sd = mean(apply(f$theta[, -j73], 2, sd)))  # average posterior sd, other schools
+}
+# M4 refit with school 73's estimate and standard error replaced
+refit_73 <- function(tr, co) {
+  y_new <- y_star
+  s_new <- s
+  y_new[j73] <- mean(tr) - mean(co)                          # new delta_hat_73
+  s_new[j73] <- sigma_ols * sqrt(1 / length(tr) + 1 / length(co))  # new s_73
+  summary_73(fit_M4(y_new, s_new, n_draws = 4000), y_new, s_new)
+}
+
+original <- summary_73(fit4, y_star, s)   # the M4 fit of Section 6.2
+set.seed(702)
+B_rep <- 200
+# (i) Sub-sampling without replacement: a quarter of each arm (rounded up)
+sub <- replicate(B_rep, refit_73(
+  sample(treated_73, ceiling(length(treated_73) / 4)),
+  sample(control_73, ceiling(length(control_73) / 4))))
+# (ii) Over-sampling with replacement: three times each arm
+over <- replicate(B_rep, refit_73(
+  sample(treated_73, 3 * length(treated_73), replace = TRUE),
+  sample(control_73, 3 * length(control_73), replace = TRUE)))
+# One row per version; sub and over are averaged over the B_rep resamples
+resample_tab <- rbind(Original = original, `Sub-sampled` = rowMeans(sub),
+                      `Over-sampled` = rowMeans(over))
+```
+
+To illustrate partial pooling, Gelman, Hill and Yajima (2012) refit their multilevel model after reducing Site 3 from 138 children to a random 30, and after bootstrapping it up to 300 (their Figure 3). Site 3 is pulled toward the others when it's small and moves away from them when it's large, and they note that the overall uncertainty increases when Site 3 is over-sampled, since a larger sample with the same point estimate makes the model more certain that the effects vary, and so less certain about their mean. The same experiment is done here with school 73 (`r length(treated_73)` treated and `r length(control_73)` control students). Sub-sampling keeps a random quarter of its students (6 of the 24 treated and 10 of the 40 control, drawn without replacement), and over-sampling triples them (72 treated and 120 control, drawn with replacement). Each time, $\hat\delta_{73}$ and $s_{73}$ are recomputed (keeping $\hat\sigma_{\text{OLS}}$, so that only school 73 changes), the other schools are left unchanged, and M4 is refitted. Each case is repeated 200 times and the posterior summaries are averaged.
+
+Table \ref{tab:tab-resample} gives the results. Only $\hat\delta_{73}$ and $s_{73}$ change, and $E[\delta_{73} \mid y] \approx (1 - B_{73}) \hat\delta_{73} + B_{73} \mu$, $\text{sd}(\delta_{73} \mid y) \approx \sqrt{1 - B_{73}}\, s_{73}$ with $B_{73} = s_{73}^2 / (s_{73}^2 + \tau^2)$. Sub-sampling doubles $s_{73}$, so $B_{73}$ rises from `r sprintf("%.2f", resample_tab["Original", "B73"])` to `r sprintf("%.2f", resample_tab["Sub-sampled", "B73"])`: school 73 is pulled much closer to $\mu$ (posterior mean $`r sprintf("%.2f", resample_tab["Sub-sampled", "post_mean"])`$) and its interval widens. Over-sampling divides $s_{73}$ by $\sqrt 3$, so $B_{73}$ falls to `r sprintf("%.2f", resample_tab["Over-sampled", "B73"])` and the posterior moves toward $\hat\delta_{73}$ ($`r sprintf("%.2f", resample_tab["Over-sampled", "post_mean"])`$) with a smaller sd. The posteriors of $\mu$ and $\tau$, and the precision of the other schools, don't move much. So only half of what Gelman, Hill and Yajima found appears: the change in shrinkage is clear, but the increase in overall uncertainty when school 73 is over-sampled is tiny ($E[\tau \mid y]$ from `r sprintf("%.3f", resample_tab["Original", "tau_mean"])` to `r sprintf("%.3f", resample_tab["Over-sampled", "tau_mean"])` and $\text{sd}(\mu \mid y)$ from `r sprintf("%.3f", resample_tab["Original", "mu_sd"])` to `r sprintf("%.3f", resample_tab["Over-sampled", "mu_sd"])`), though in the same direction. This is probably because they had 8 sites and STAR has 79 schools, so changing one school's sampling has a much smaller effect on what the model learns about all the schools. The over-sampled data are also not additional information, since they repeat each student about 3 times; but because the copies are treated as independent students, the school's data are trusted more than they should be.
+
+```{r tab-resample}
+# Math mode for proper minus signs
+num <- function(x, digits) sprintf(paste0("$%.", digits, "f$"), x)
+tab_res <- data.frame(
+  Data = rownames(resample_tab),
+  `$\\hat\\delta_{73}$` = num(resample_tab[, "delta_hat"], 2),
+  `$s_{73}$` = num(resample_tab[, "s73"], 3),
+  `$E[\\delta_{73}]$` = num(resample_tab[, "post_mean"], 2),
+  `$\\text{sd}(\\delta_{73})$` = num(resample_tab[, "post_sd"], 3),
+  `$E[B_{73}]$` = num(resample_tab[, "B73"], 2),
+  `$E[\\mu]$` = num(resample_tab[, "mu_mean"], 3),
+  `$\\text{sd}(\\mu)$` = num(resample_tab[, "mu_sd"], 3),
+  `$E[\\tau]$` = num(resample_tab[, "tau_mean"], 3),
+  `$\\text{sd}(\\tau)$` = num(resample_tab[, "tau_sd"], 3),
+  `Other sd` = num(resample_tab[, "other_sd"], 3),
+  check.names = FALSE)
+knitr::kable(tab_res, format = "latex", booktabs = TRUE, row.names = FALSE, linesep = "",
+             escape = FALSE,
+             caption = "School 73 sub-sampled and over-sampled, M4 refitted: posterior summaries given the data (sub- and over-sampled: averaged over the 200 resamples). Other sd: average posterior sd of the other 78 $\\delta_j$.")
+```
+
+## School location as an explanation of the differences {#sec:location}
+
+```{r location}
+# M4 with One Mean per School Location
+# Location of each school (from its first student)
+loc <- star$urbanicity[match(est$school, star$school)]
+
+# theta_j | mu, tau ~ N(mu_u(j), tau^2), mu_u ~ N(0, A^2): P_u and m_u as in fit_M4 per location u,
+# and pi(tau | y) gets one factor P_u^(-1/2) exp(P_u m_u^2 / 2) per location
+fit_M4_loc <- function(y, s, loc, n_draws = 4000) {
+  V <- outer(s^2, tau_grid^2, "+")
+  U <- nlevels(loc)
+  P <- m <- matrix(NA, U, length(tau_grid))   # one row per location, one column per grid point
+  for (u in 1:U) {
+    in_u <- loc == levels(loc)[u]             # schools of location u
+    P[u, ] <- 1 / A^2 + colSums(1 / V[in_u, ])
+    m[u, ] <- colSums(y[in_u] / V[in_u, ]) / P[u, ]
+  }
+  # Product of the U location factors at each grid point
+  post <- 1 / (1 + tau_grid^2 / c_cauchy^2) * apply(P^(-1/2) * exp(P * m^2 / 2), 2, prod) *
+    apply(dnorm(y, 0, sqrt(V)), 2, prod)
+  g <- sample(length(tau_grid), n_draws, replace = TRUE, prob = post)
+  tau <- tau_grid[g]
+  # mu_u | tau, y ~ N(m_u, 1 / P_u): one column per location (t() puts the draws in rows)
+  mu <- matrix(rnorm(n_draws * U, mean = t(m[, g]), sd = t(1 / sqrt(P[, g]))), n_draws, U)
+  colnames(mu) <- levels(loc)
+  # theta_j as in fit_M4 with its location's mean
+  s2_mat <- matrix(s^2, n_draws, J, byrow = TRUE)
+  y_mat <- matrix(y, n_draws, J, byrow = TRUE)
+  B <- s2_mat / (s2_mat + tau^2)
+  theta <- matrix(rnorm(n_draws * J, mean = (1 - B) * y_mat + B * mu[, as.integer(loc)],
+                        sd = sqrt((1 - B) * s2_mat)), n_draws, J)
+  list(theta = theta, mu = mu, tau = tau)
+}
+
+set.seed(702)
+fit_loc <- fit_M4_loc(y_star, s, loc)
+mu_loc <- colMeans(fit_loc$mu)
+mu_loc_q <- apply(fit_loc$mu, 2, quantile, probs = c(0.025, 0.975))
+# Share of between-school variance explained by location: var of location means / (that + tau^2)
+loc_var <- apply(fit_loc$mu[, as.integer(loc)], 1, function(m) mean((m - mean(m))^2))
+share_loc <- loc_var / (loc_var + fit_loc$tau^2)
+```
+
+The effects clearly vary between schools ($\tau \approx `r sprintf("%.2f", mean(fit4$tau))`$), so a natural question is whether something about the schools explains it. Krueger (1999) found larger effects for minority students and students on free lunch, so the effect could depend on the kind of school, and Gelman, Hill and Yajima (2012) point out that a multilevel model can pool toward a group-level regression instead of a common mean. The only school-level variable in the data is the location: `r table(loc)["inner-city"]` inner-city, `r table(loc)["suburban"]` suburban, `r table(loc)["rural"]` rural and `r table(loc)["urban"]` urban schools. M4 is extended by giving each location its own mean: $\theta_j \mid \mu, \tau \sim N(\mu_{u(j)}, \tau^2)$, where $u(j)$ is the location of school $j$, with $\mu_u \stackrel{\text{iid}}{\sim} N(0, A^2)$ and the same prior on $\tau$. Given $\tau$, the four $\mu_u$ are independent normal--normal updates, each using only the schools of its location, so the exact M4 sampler carries over with one $P$ and one $m$ per location (Appendix \ref{sec:appendix}).
+
+The location means are `r sprintf("%.2f", mu_loc["inner-city"])` (inner-city), `r sprintf("%.2f", mu_loc["suburban"])` (suburban), `r sprintf("%.2f", mu_loc["rural"])` (rural) and `r sprintf("%.2f", mu_loc["urban"])` (urban), and their intervals overlap a lot (Figure \ref{fig:location}); for example $P(\mu_{\text{inner-city}} > \mu_{\text{rural}} \mid y) = `r sprintf("%.2f", mean(fit_loc$mu[, "inner-city"] > fit_loc$mu[, "rural"]))`$. Suburban schools may have smaller effects, but with `r table(loc)["suburban"]` schools that can't be told apart from noise (interval $`r sprintf("%.2f", mu_loc_q[1, "suburban"])`$ to `r sprintf("%.2f", mu_loc_q[2, "suburban"])`). Most importantly, $\tau$ doesn't go down (`r sprintf("%.2f", mean(fit_loc$tau))`, against `r sprintf("%.2f", mean(fit4$tau))` under M4): on average the location accounts for `r round(100 * mean(share_loc))`% of the variation between schools (95% interval `r round(100 * quantile(share_loc, 0.025), 1)`% to `r round(100 * quantile(share_loc, 0.975))`%). So there is no evidence that the effect depends on the location, though a share of up to about `r round(100 * quantile(share_loc, 0.975))`% can't be ruled out. The variation between schools comes either from things that aren't in the data, like how each school implemented small classes and which teachers it had, or from classroom effects that $s_j$ doesn't account for (Section \ref{sec:robust}).
+
+```{r fig-location, fig.width = 5, fig.height = 2.8, fig.align = "center", fig.cap = "STAR estimates $\\hat\\delta_j$ by school location (gray, number of schools in brackets; school 73 in red), with the posterior mean and 95\\% interval of each location mean $\\mu_u$ (black). The dashed line is $E[\\mu \\mid y]$ under M4. \\label{fig:location}"}
+par(mar = c(2.5, 3.5, 0.5, 0.5), cex = 0.7, mgp = c(2, 0.6, 0))
+# Estimates left of each location, its mean and interval right
+plot(as.integer(loc) - 0.12, y_star, pch = 19, cex = 0.7, xlim = c(0.5, 4.5), xaxt = "n",
+     col = ifelse(1:J == j73, "red", adjustcolor("gray40", alpha.f = 0.4)),
+     xlab = "", ylab = "effect (control-group sd)")
+axis(1, at = 1:4, labels = paste0(levels(loc), " (", table(loc), ")"))
+text(as.integer(loc)[j73] - 0.12, y_star[j73], "73", pos = 2, col = "red")
+segments(1:4 + 0.12, mu_loc_q[1, ], 1:4 + 0.12, mu_loc_q[2, ], lwd = 2)
+points(1:4 + 0.12, mu_loc, pch = 19)
+abline(h = mean(fit4$mu), lty = 2)
+```
+
+```{r readme-hero, include = FALSE, dev = "png", dpi = 150, fig.width = 8, fig.height = 4.6}
+# README Figure (not in the report): Classical vs M4
+par(mfrow = c(1, 2), mar = c(4, 0.6, 3, 0.6), oma = c(0, 2, 0, 0), cex = 0.85,
+    mgp = c(2.2, 0.7, 0))
+for (nm in c("Unadjusted", "M4")) {
+  f <- star_fits[[nm]]
+  col <- ifelse(f$claim, "black", "gray70")
+  col[j73] <- "red"
+  plot(NA, xlim = c(-1.7, 2.2), ylim = c(1, J), yaxt = "n", ylab = "",
+       xlab = "effect of small classes (control-group sd)",
+       main = if (nm == "Unadjusted") paste0("Separate estimates: ", sum(f$claim), " claims")
+              else paste0("Multilevel model: ", sum(f$claim), " claims"))
+  abline(v = 0, col = "gray70")
+  if (nm == "M4") abline(v = mean(fit4$mu), lty = 2, col = "gray40")   # common mean
+  segments(f$lower[ord], 1:J, f$upper[ord], 1:J, col = col[ord])
+  points(f$est[ord], 1:J, pch = 19, cex = 0.5, col = col[ord])
+  text(f$upper[j73], 1, "73", pos = 4, col = "red")
+}
+mtext("79 schools, ordered by their separate estimate", side = 2, outer = TRUE, line = 0.5,
+      cex = 0.85)
+```
+
+```{r readme-tradeoff, include = FALSE, dev = "png", dpi = 150, fig.width = 8, fig.height = 3.2}
+# README Figure: Correct vs Wrong Claims in Four Scenarios
+readme_scen <- c(S5 = "Moderate spread (S5)", S9 = "STAR-like (S9)",
+                 S10 = "Harmful minority (S10)", S8 = "Sparse (S8)")
+par(mfrow = c(1, 4), mar = c(3.5, 3.3, 2, 0.5), oma = c(0, 0, 2.2, 0), cex = 0.75,
+    mgp = c(2.1, 0.6, 0))
+for (k in names(readme_scen)) {
+  plot(n_wrong[, k], n_correct[, k], pch = proc_pch, cex = c(rep(1.3, 6), 1.8), col = proc_cols,
+       xlim = c(0, 1.1 * max(n_wrong[, k])), ylim = c(0, 1.1 * max(n_correct[, k])),
+       xlab = "wrong claims", ylab = "correct claims", main = readme_scen[k], cex.main = 0.95)
+}
+par(fig = c(0, 1, 0, 1), oma = c(0, 0, 0, 0), mar = c(0, 0, 0, 0), new = TRUE)
+plot.new()
+legend("top", legend = procedures, col = proc_cols, pch = proc_pch, pt.cex = 1.2, horiz = TRUE,
+       bty = "n", cex = 0.85, text.width = strwidth(procedures, cex = 0.85))
+```
+
+\FloatBarrier
+
+# Conclusions {#sec:conclusions}
+
+The simulation backs up the argument of Gelman, Hill and Yajima (2012). When all effects are different from zero, the guarantees of Bonferroni and BH hold trivially, and they lower the number of wrong signs only by making far fewer claims. The hierarchical model M4 adapts on its own: it shrinks a lot and claims almost nothing when the effects can't be told apart from noise, and behaves like the unadjusted procedure when they are well separated, with an RMSE close to the best possible one once $\tau^*/\tilde s \ge 1$. In the settings closest to STAR it gives up a few correct claims, compared with unadjusted tests, to halve the wrong ones, while Bonferroni and BH give up many more; only when most effects are exactly zero (S8) are BH and the horseshoe better. Learning the common mean matters, since shrinking toward 0 (M2) is costly when the average effect isn't 0. M4 also held up in the two non-normal scenarios, but its intervals are least reliable for the schools unlike the rest. On the computing side, the Gibbs sampler and Stan give the same posterior for the student-level model, with Stan about `r round((ess_td / times)[2] / (ess_td / times)[1])` times more efficient for $\tau_\delta$, and the school-level model M4 gives almost the same answers as the student-level model at a fraction of the cost.
+
+If a school district asked which of its schools benefited from small classes, and how confident it can be in the answer, it should get the results of the hierarchical model M4 or (H), the most reliable procedure in the simulated settings closest to STAR. The conclusion is that on average, small classes raised kindergarten math scores by about `r sprintf("%.2f", mean(fit4$mu))` control-group standard deviations (95% interval `r sprintf("%.2f", quantile(fit4$mu, 0.025))` to `r sprintf("%.2f", quantile(fit4$mu, 0.975))`), and this holds up under every check of Section \ref{sec:robust}. Schools differ (the effects have an sd of about `r sprintf("%.2f", mean(fit4$tau))` if classmates are independent), partly because small classes may work better in some schools (implementations might differ across schools), and partly because of the luck of which teachers and children ended up where; the school's location doesn't seem to explain it. Taken at face value, M4 says that small classes helped in `r claims_tab["M4", "Positive"]` schools (`r sum(star_fits$M4$claim & p_pos < 0.985 & p_pos > 0.5)` of them with $P(\delta_j > 0 \mid y)$ below 0.985) and hurt in school 73, which should be investigated before blaming class size. It also implies that the effect was negative in about `r round(100 * mean(pnorm(-fit4$mu / fit4$tau)))`% of schools (95% interval `r round(100 * quantile(pnorm(-fit4$mu / fit4$tau), 0.025))`% to `r round(100 * quantile(pnorm(-fit4$mu / fit4$tau), 0.975))`%), so some of the other `r J - claims_tab["M4", "Positive"] - claims_tab["M4", "Negative"]` schools probably did worse with small classes too (`r sum(star_fits$M4$est[!star_fits$M4$claim] < 0)` of them have a negative posterior mean), even though none of them can be singled out. But all of these school-level statements, and the size of $\tau$, assume that students in the same classroom are independent. With a design effect of 2, which a small classroom correlation would give, only `r deff_res[deff == 2, "pos"]` schools are claimed and school 73's interval includes 0. So the district can be confident about the average effect, but much less about which schools benefited, and even less about rankings. Comparing the claimed schools with the others would not help either, since the difference between "significant" and "not significant" is not itself significant (Gelman and Stern, 2006). The way forward is to explain the variation directly, by adding to the model what differs between schools, such as how small classes were implemented.
+
+All of this rests on one year (kindergarten), and the schools in the experiment had to be large enough for all three class types, so they may not be typical of a district. Students without a kindergarten math score are left out, which would bias the estimates if who is missing differs between small and regular classes, and that can't be checked with this data. With classroom identifiers, a level for classrooms within schools would separate the effect of class size from the effect of the particular teachers, and the later years of STAR could be added as further outcomes of the same multilevel model, as Gelman, Hill and Yajima (2012) do with several test scores in their last section.
+
+# References {-}
+
+Benjamini, Y. and Hochberg, Y. (1995). Controlling the false discovery rate: a practical and powerful approach to multiple testing. *Journal of the Royal Statistical Society: Series B* 57, 289--300.
+
+Betancourt, M. and Girolami, M. (2015). Hamiltonian Monte Carlo for hierarchical models. In *Current Trends in Bayesian Methodology with Applications*, 79--101. CRC Press.
+
+Carpenter, B., Gelman, A., Hoffman, M. D., Lee, D., Goodrich, B., Betancourt, M., Brubaker, M., Guo, J., Li, P. and Riddell, A. (2017). Stan: a probabilistic programming language. *Journal of Statistical Software* 76(1), 1--32.
+
+Carvalho, C. M., Polson, N. G. and Scott, J. G. (2010). The horseshoe estimator for sparse signals. *Biometrika* 97, 465--480.
+
+Gelman, A. (2006). Prior distributions for variance parameters in hierarchical models. *Bayesian Analysis* 1, 515--534.
+
+Gelman, A. and Carlin, J. (2014). Beyond power calculations: assessing Type S (sign) and Type M (magnitude) errors. *Perspectives on Psychological Science* 9, 641--651.
+
+Gelman, A., Hill, J. and Yajima, M. (2012). Why we (usually) don't have to worry about multiple comparisons. *Journal of Research on Educational Effectiveness* 5, 189--211.
+
+Gelman, A., Roberts, G. O. and Gilks, W. R. (1996). Efficient Metropolis jumping rules. In *Bayesian Statistics 5*, 599--607. Oxford University Press.
+
+Gelman, A. and Stern, H. (2006). The difference between "significant" and "not significant" is not itself statistically significant. *The American Statistician* 60, 328--331.
+
+Gelman, A. and Tuerlinckx, F. (2000). Type S error rates for classical and Bayesian single and multiple comparison procedures. *Computational Statistics* 15, 373--390.
+
+Kleiber, C. and Zeileis, A. (2008). *Applied Econometrics with R*. Springer. (R package AER.)
+
+Krueger, A. B. (1999). Experimental estimates of education production functions. *Quarterly Journal of Economics* 114, 497--532.
+
+Makalic, E. and Schmidt, D. F. (2016). A simple sampler for the horseshoe estimator. *IEEE Signal Processing Letters* 23, 179--182.
+
+Rubin, D. B. (1981). Estimation in parallel randomized experiments. *Journal of Educational Statistics* 6, 377--401.
+
+Vehtari, A., Gelman, A., Simpson, D., Carpenter, B. and Bürkner, P.-C. (2021). Rank-normalization, folding, and localization: an improved $\hat R$ for assessing convergence of MCMC. *Bayesian Analysis* 16, 667--718.
+
+\appendix
+
+# Derivations {#sec:appendix}
+
+## The normal update
+
+If $\theta \sim N(m_0, v_0)$ and $y \mid \theta \sim N(\theta, s^2)$, then
+$$\pi(\theta \mid y) \propto \exp\Big\{-\frac{(y - \theta)^2}{2 s^2} - \frac{(\theta - m_0)^2}{2 v_0}\Big\} \propto \exp\Big\{-\frac12 \Big(\frac{1}{s^2} + \frac{1}{v_0}\Big) \theta^2 + \theta \Big(\frac{y}{s^2} + \frac{m_0}{v_0}\Big)\Big\}.$$
+The precision is $1/s^2 + 1/v_0$, and the mean is the linear coefficient divided by the precision, so
+$$\theta \mid y \sim N\Big(\frac{v_0 y + s^2 m_0}{v_0 + s^2},\ \frac{v_0 s^2}{v_0 + s^2}\Big).$$
+M1 is this with $m_0 = 0$ and $v_0 = A^2$, school by school, since prior and likelihood both factor over the schools.
+
+## M2, M4 and M4 with location means
+
+Given $\mu$ and $\tau$, the update above with $m_0 = \mu$ and $v_0 = \tau^2$ gives mean $(\tau^2 y_j + s_j^2 \mu)/V_j$ and variance $\tau^2 s_j^2 / V_j$, and since $\tau^2 / V_j = 1 - B_j$ and $s_j^2 / V_j = B_j$,
+$$\theta_j \mid \mu, \tau, y \sim N\big((1 - B_j) y_j + B_j \mu,\ (1 - B_j) s_j^2\big).$$
+Writing $y_j = \theta_j + \varepsilon_j$ with $\theta_j \sim N(\mu, \tau^2)$ independent of $\varepsilon_j \sim N(0, s_j^2)$, $y_j \mid \mu, \tau \sim N(\mu, V_j)$, independently over $j$. With the prior $\mu \sim N(0, A^2)$,
+$$\pi(\mu \mid \tau, y) \propto e^{-\frac{\mu^2}{2A^2}} \prod_j e^{-\frac{(y_j - \mu)^2}{2 V_j}}, \quad \text{whose exponent is} \quad -\sum_j \frac{y_j^2}{2V_j} - \frac{P \mu^2}{2} + P m \mu, \qquad P = \frac{1}{A^2} + \sum_j \frac{1}{V_j},\ m = \frac{1}{P} \sum_j \frac{y_j}{V_j},$$
+so $\mu \mid \tau, y \sim N(m, 1/P)$. To get $\pi(\tau \mid y)$, $\mu$ is integrated out of $\pi(\tau)\, \pi(\mu) \prod_j N(y_j; \mu, V_j)$. The factors $V_j^{-1/2}$ of the normal densities depend on $\tau$ and are kept, while the $2\pi$'s and the constant of $\pi(\mu)$ are dropped. Completing the square, $-\frac{P\mu^2}{2} + P m \mu = -\frac{P}{2}(\mu - m)^2 + \frac{P m^2}{2}$, so $\int e^{-P\mu^2/2 + P m \mu}\, d\mu = \sqrt{2\pi/P}\, e^{P m^2/2}$ and
+$$\pi(\tau \mid y) \propto \frac{1}{1 + \tau^2/c^2}\, P^{-1/2} e^{P m^2 / 2} \prod_{j=1}^J V_j^{-1/2} e^{-y_j^2/(2V_j)},$$
+where $P$ and $m$ depend on $\tau$ through the $V_j$. Since $\pi(\theta, \mu, \tau \mid y) = \pi(\tau \mid y)\, \pi(\mu \mid \tau, y) \prod_j \pi(\theta_j \mid \mu, \tau, y)$, drawing $\tau$, then $\mu$, then each $\theta_j$ gives exact, independent draws. M2 is the same with $\mu = 0$ fixed, so without the factor $P^{-1/2} e^{P m^2/2}$.
+
+With location means, the $\mu_u$ are independent a priori and the likelihood of school $j$ only involves $\mu_{u(j)}$, so the exponent splits into one such term per location. Given $\tau$ the $\mu_u$ are then independent with $\mu_u \mid \tau, y \sim N(m_u, 1/P_u)$, $P_u = A^{-2} + \sum_{j: u(j) = u} V_j^{-1}$ and $m_u = P_u^{-1} \sum_{j: u(j) = u} y_j / V_j$, $\pi(\tau \mid y)$ has one factor $P_u^{-1/2} e^{P_u m_u^2/2}$ per location, and $\theta_j$ is updated as above with $\mu_{u(j)}$ in place of $\mu$.
+
+## M3
+
+If $\eta \sim C_+(0, 1)$, then $\tau \eta$ has density $\frac{1}{\tau} \cdot \frac{2}{\pi}\, \frac{1}{1 + x^2/\tau^2}$, which is $C_+(0, \tau)$, so $\sqrt{\lambda_j} \mid \tau \sim C_+(0, \tau)$ is the same as $\lambda_j = \tau^2 \eta_j^2$ with $\eta_j \sim C_+(0, 1)$. Next, if $x^2 \mid \xi \sim \text{IG}(\frac12, \frac1\xi)$ and $\xi \sim \text{IG}(\frac12, \frac{1}{a^2})$, then, using $\int_0^\infty \xi^{-2} e^{-b/\xi}\, d\xi = 1/b$,
+$$p(x^2) \propto (x^2)^{-3/2} \int_0^\infty \xi^{-1/2} e^{-\frac{1}{\xi x^2}}\, \xi^{-3/2} e^{-\frac{1}{a^2 \xi}}\, d\xi = \frac{(x^2)^{-3/2}}{1/x^2 + 1/a^2} = \frac{(x^2)^{-1/2}}{1 + x^2/a^2},$$
+where $\xi^{-1/2}$ is the factor $b^a$ of the first inverse-gamma density, kept because it depends on $\xi$. Changing variables from $x^2$ to $x > 0$ multiplies by $2x$, giving $p(x) \propto (1 + x^2/a^2)^{-1}$, the $C_+(0, a)$ density. Applying this with $a = 1$ to each $\eta_j$ (auxiliary $\xi_j$) and with $a = c$ to $\tau$ (auxiliary $\omega$), the augmented model is
+$$\theta_j \mid \eta_j, \tau \sim N(0, \tau^2 \eta_j^2), \quad \eta_j^2 \mid \xi_j \sim \text{IG}(\tfrac12, \tfrac{1}{\xi_j}), \quad \xi_j \sim \text{IG}(\tfrac12, 1), \quad \tau^2 \mid \omega \sim \text{IG}(\tfrac12, \tfrac1\omega), \quad \omega \sim \text{IG}(\tfrac12, \tfrac{1}{c^2}),$$
+and its $\theta$-marginal is M3. Each full conditional keeps the factors of the joint density that contain that variable:
+
+* $\theta_j$: $N(y_j; \theta_j, s_j^2)\, N(\theta_j; 0, \tau^2\eta_j^2)$, the normal update with $m_0 = 0$ and $v_0 = \tau^2 \eta_j^2$.
+* $\eta_j^2$: $(\eta_j^2)^{-1/2} e^{-\theta_j^2/(2\tau^2\eta_j^2)} \cdot (\eta_j^2)^{-3/2} e^{-1/(\xi_j \eta_j^2)} = (\eta_j^2)^{-2} \exp\{-(1/\xi_j + \theta_j^2/(2\tau^2))/\eta_j^2\}$, an $\text{IG}(1, 1/\xi_j + \theta_j^2/(2\tau^2))$ kernel.
+* $\xi_j$: $\xi_j^{-1/2} e^{-1/(\xi_j \eta_j^2)} \cdot \xi_j^{-3/2} e^{-1/\xi_j} = \xi_j^{-2} \exp\{-(1 + 1/\eta_j^2)/\xi_j\}$, an $\text{IG}(1, 1 + 1/\eta_j^2)$ kernel.
+* $\tau^2$: $\prod_j (\tau^2)^{-1/2} e^{-\theta_j^2/(2\tau^2\eta_j^2)} \cdot (\tau^2)^{-3/2} e^{-1/(\omega\tau^2)} = (\tau^2)^{-J/2 - 3/2} \exp\{-(1/\omega + \sum_j \theta_j^2/(2\eta_j^2))/\tau^2\}$, an $\text{IG}((J+1)/2, \cdot)$ kernel.
+* $\omega$: as $\xi_j$, with $\tau^2$ and $1/c^2$ in place of $\eta_j^2$ and 1, so $\text{IG}(1, 1/c^2 + 1/\tau^2)$.
+
+Each update draws from a full conditional, so it leaves the augmented posterior invariant, and so does the cycle. All full conditionals have positive densities, so the chain converges to the augmented posterior, and its $\theta$-draws come from M3's posterior. In R, an $\text{IG}(a, b)$ draw is `1 / rgamma(1, shape = a, rate = b)`.
+
+## Model (H)
+
+For school $j$, the likelihood of $\beta_j = (\gamma_j, \delta_j)^\top$ is a normal linear regression $Y_j \sim N_n(X_j \beta_j, \sigma^2 I)$, and the prior is $N_2(m_0, D)$. Their product is $\propto \exp\{-\frac12 \beta_j^\top \Psi_j \beta_j + \beta_j^\top (D^{-1} m_0 + X_j^\top Y_j/\sigma^2)\}$ with $\Psi_j = D^{-1} + X_j^\top X_j/\sigma^2$, which gives the bivariate normal of Section \ref{sec:gibbs}. Given the $\delta_j$, $\mu_\delta$ is a normal mean with $J$ observations $\delta_j \sim N(\mu_\delta, \tau_\delta^2)$ and prior $N(0, A^2)$, so the normal update with $J$ observations gives precision $J/\tau_\delta^2 + 1/A^2$ and mean $(\sum_j \delta_j/\tau_\delta^2)$ divided by that precision. For the precision $\phi = 1/\sigma^2$, the Gamma(1/2, 1/2) prior times the likelihood $\phi^{N/2} e^{-\phi\, \text{RSS}/2}$ is $\phi^{(1+N)/2 - 1} e^{-\phi (1 + \text{RSS})/2}$, a $\text{Gamma}((1+N)/2, (1 + \text{RSS})/2)$ kernel. Finally, $\pi(\tau_\delta \mid \cdot)$ is the half-Cauchy prior times $\prod_j N(\delta_j; \mu_\delta, \tau_\delta^2) \propto \tau_\delta^{-J} \exp\{-\sum_j (\delta_j - \mu_\delta)^2 / (2\tau_\delta^2)\}$, which is not a standard density, hence the Metropolis--Hastings step.

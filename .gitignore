@@ -1,0 +1,15 @@
+.Rhistory
+.RData
+.Rproj.user/
+Rplots.pdf
+
+*.tex
+*.log
+*.knit.md
+*_files/
+*_cache/
+figures/*.pdf
+
+stan/*.rds
+
+.DS_Store
